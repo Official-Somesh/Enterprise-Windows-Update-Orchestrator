@@ -3,11 +3,11 @@
 
 
 # Overview
-# Enterprise Windows Update Orchestrator is an advanced PowerShell remediation framework built to automate diagnosis, classification, and recovery of Windows Update installation failures across enterprise-managed devices.
+Enterprise Windows Update Orchestrator is an advanced PowerShell remediation framework built to automate diagnosis, classification, and recovery of Windows Update installation failures across enterprise-managed devices.
 Unlike traditional update reset scripts, this framework performs intelligent analysis before selecting the remediation path, ensuring the least disruptive recovery method is attempted first.
 
 
-The platform combines:
+# The platform combines:
 Windows Update Remediation
 SCCM Client Operations
 BITS Health Management
@@ -17,15 +17,11 @@ Failure Classification
 Checkpoint Recovery
 Controlled Reboot Scheduling
 Compliance Reporting
-
-
 into a single orchestration workflow.
 
 
-Core Capabilities
+# Core Capabilities
 Windows Update Intelligence Gathering (WUIG)
-
-
 Before remediation begins, the framework collects:
 Pending Updates
 Current UBR Version
@@ -37,17 +33,12 @@ SCCM Update State
 Installed KB Verification
 Available Disk Space
 
-
 This information drives all remediation decisions.
-
-
 Failure Classification Engine
-
-
 Automatically classifies failures into categories including:
 
 
-DNS Failures
+# DNS Failures
 Connectivity Failures
 WinRM Errors
 Session Loss
@@ -56,29 +47,24 @@ BITS Failures
 DISM Source Failures
 SCCM Client Health Issues
 Folder Lock Conditions
-
-
 Each classification generates a recommended next remediation action.
-
-
 BITS Detection and Self-Healing
-New Capability
 
-
+# New Capability
 The platform continuously evaluates Background Intelligent Transfer Service (BITS) health.
 
 
-Detection Criteria:
+# Detection Criteria:
 Active BITS Fatal Errors
 Sustained BITS Transient Errors
 Repeated BITS Event Log Failures
 Corrupted Downloader Queue States
 
 
-Recovery Workflow:
+# Recovery Workflow:
 
 
-Phase 1
+# Phase 1
 Initial BITS Recovery
 Stops SCCM services
 Stops BITS services
@@ -89,7 +75,7 @@ Renames Catroot2
 Restarts all update services
 
 
-Phase 2
+# Phase 2
 Advanced BITS Configuration Repair
 Automatically executes: sc.exe config bits
 repair sequences when previous remediation attempts have already executed within a lookback period
@@ -101,7 +87,7 @@ This framework uses: WUReset_State.json
 to track progress.
 
 
-Benefits:
+# Benefits:
 Safe restart after interruption
 Recovery after reboot
 No duplicate processing
@@ -110,7 +96,7 @@ Partial success handling
 The framework automatically resumes unfinished remediation stages.
 
 
-Progress-Aware Folder Recovery
+# Progress-Aware Folder Recovery
 Targets:
 SoftwareDistribution
 Catroot2
@@ -124,14 +110,14 @@ Post-reboot retry logic
 Instead of failing immediately, the framework measures actual deletion progress before determining whether a folder is genuinely locked.
 
 
-DISM and Component Store Repair
+# DISM and Component Store Repair
 Automates:
 DISM /CheckHealth
 DISM /ScanHealth
 DISM /RestoreHealth
 
 
-Additional capabilities:
+# Additional capabilities:
 Command timeout protection
 TrustedInstaller restart logic
 Source-file failure detection
@@ -143,14 +129,14 @@ The script specifically recognizes:
 and recommends ISO-based remediation when required.
 
 
-Smart DISM/SFC History Tracking
+# Smart DISM/SFC History Tracking
 The framework stores remediation history using hidden marker files.
 Benefits:
 Prevents Redundant Remediation
 If successful DISM/SFC repairs ran recently: DISM/SFC is skipped
 
 
-Prevents Repeating Known Failures
+# Prevents Repeating Known Failures
 If previous execution already failed with:
 0x800f081f
 0x800f0915
@@ -158,7 +144,7 @@ the framework avoids wasting another hour running the same unsuccessful repair p
 SCCM Integration
 
 
-Triggers:
+# Triggers:
 Machine Policy Retrieval
 Application Deployment Evaluation
 Software Update Scan
@@ -166,22 +152,16 @@ Deployment Evaluation
 State Message Cycle
 
 
-Also supports:
+# Also supports:
 CCM_SoftwareUpdatesManager.InstallUpdates()
 for automated update installation.
-
-
 SCCM False Positive Detection
-
-
 Detects scenarios where:
-
-
 SCCM reports missing updates
 Corresponding KB already exists
 
 
-When this occurs:
+# When this occurs:
 WUReset is skipped
 DISM is skipped
 SFC is skipped
@@ -189,7 +169,7 @@ SCCM refresh cycles execute instead
 This prevents unnecessary remediation.
 
 
-Automated Reboot Orchestration
+# Automated Reboot Orchestration
 Schedules reboots at:
 8:00 PM
 when:
@@ -200,7 +180,7 @@ Extended uptime thresholds are exceeded
 Reboots are verified through scheduled task validation before reporting success
 
 
-Reporting
+# Reporting
 CSV Report
 Generated automatically:
 C:\Temp\WU_Master_Report_<timestamp>.csv
@@ -216,7 +196,7 @@ Generated automatically:
 C:\Temp\WU_Master_Log_<timestamp>.log
 
 
-Decision Flow:
+# Decision Flow:
 Connect Device
       │
       ▼
@@ -257,7 +237,7 @@ Reboot Decision
 Reporting
 
 
-Supported Remediation Scenarios
+# Supported Remediation Scenarios
 
 
 ✅ Windows Update Failures
@@ -277,7 +257,8 @@ Supported Remediation Scenarios
 ✅ Network Connectivity Failures
 ✅ DNS Failures
 ✅ Session Interruption Recovery
-Author
 
+# Author
+# Somesh Chandra Sharma
 
 Somesh Sharma
