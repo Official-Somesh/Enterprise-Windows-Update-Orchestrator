@@ -1,0 +1,2548 @@
+# ============================================================
+# Enterprise Windows Update Orchestrator
+# Failure-Classified + Checkpoint-Aware + Progress-Aware Version
+# ============================================================
+# Author: Somesh Sharma
+# Contact: Via GitHub
+# Repository: https://github.com/Official-Somesh/Enterprise-Windows-Update-Orchestrator
+# ============================================================
+
+# =========================
+# INPUT
+# =========================
+
+$deviceListPath = Read-Host "Enter device list path (Notepad File only), e.g. C:\Temp\devices.txt"
+
+if (!(Test-Path $deviceListPath)) {
+    Write-Host "File not found" -ForegroundColor Red
+    exit
+}
+
+$IntendedVersionInput = Read-Host "Enter intended Windows build/UBR version number for comparison. Example: 8457"
+
+try {
+    $IntendedVersion = [int]$IntendedVersionInput
+}
+catch {
+    Write-Host "Invalid intended version. Please enter numeric value only, for example 8457." -ForegroundColor Red
+    exit
+}
+
+$devices = Get-Content $deviceListPath | Where-Object { $_ -and $_.Trim() }
+$cred = Get-Credential
+
+if (!(Test-Path "C:\Temp")) {
+    New-Item -Path "C:\Temp" -ItemType Directory -Force | Out-Null
+}
+
+$runStamp = Get-Date -Format yyyyMMdd_HHmmss
+$csvPath = "C:\Temp\WU_Master_Report_$runStamp.csv"
+$logPath = "C:\Temp\WU_Master_Log_$runStamp.log"
+$results = @()
+
+# =========================
+# LOG FUNCTION
+# =========================
+
+function Log {
+    param(
+        [string]$Message,
+        [string]$Color = "White"
+    )
+
+    $line = "$(Get-Date -Format 'HH:mm:ss') - $Message"
+    Write-Host $line -ForegroundColor $Color
+    Add-Content -Path $logPath -Value $line
+}
+
+# =========================
+# COMMON CLASSIFICATION HELPERS
+# =========================
+
+function Add-Decision {
+    param(
+        [ref]$DecisionList,
+        [string]$Value
+    )
+
+    if ($Value -and -not ($DecisionList.Value -contains $Value)) {
+        $DecisionList.Value += $Value
+    }
+}
+
+function Classify-ConnectionError {
+    param([string]$Message)
+
+    if ($Message -match "server name cannot be resolved|No such host is known|The remote name could not be resolved") {
+        return "DNSFailure"
+    }
+
+    if ($Message -match "Network connectivity.*lost|reconnection attempt failed|connection.*lost|The I/O operation has been aborted|forcibly closed") {
+        return "SessionLost"
+    }
+
+    if ($Message -match "WinRM cannot complete the operation|firewall exception|access is denied|cannot connect|client cannot process the request") {
+        return "ConnectionFailure"
+    }
+
+    return "ConnectionFailure"
+}
+
+function Is-SCCMWMIHealthError {
+    param([string]$Message)
+
+    if ($Message -match "Invalid namespace|Provider load failure|Class not registered|Not found|0x8004100e|0x80041013|0x80041002") {
+        return $true
+    }
+
+    return $false
+}
+
+# =========================
+# REMOTE RETRY WRAPPER
+# =========================
+
+function Invoke-RemoteWithRetry {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Management.Automation.Runspaces.PSSession]$Session,
+
+        [Parameter(Mandatory = $true)]
+        [scriptblock]$ScriptBlock,
+
+        [object[]]$ArgumentList = @(),
+        [int]$RetryCount = 2,
+        [int]$DelaySeconds = 10,
+        [switch]$NoRetry
+    )
+
+    if ($NoRetry) {
+        $RetryCount = 1
+    }
+
+    for ($attempt = 1; $attempt -le $RetryCount; $attempt++) {
+        try {
+            if ($ArgumentList.Count -gt 0) {
+                return Invoke-Command -Session $Session -ScriptBlock $ScriptBlock -ArgumentList $ArgumentList -ErrorAction Stop
+            }
+            else {
+                return Invoke-Command -Session $Session -ScriptBlock $ScriptBlock -ErrorAction Stop
+            }
+        }
+        catch {
+            if ($attempt -eq $RetryCount) {
+                throw
+            }
+
+            Write-Host "Remote command failed. Retrying in $DelaySeconds seconds. Attempt $attempt of $RetryCount. Error: $($_.Exception.Message)" -ForegroundColor Yellow
+            Start-Sleep -Seconds $DelaySeconds
+        }
+    }
+}
+
+# =========================
+# SCCM CYCLE HELPER
+# =========================
+
+function Invoke-SCCMCycles {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Management.Automation.Runspaces.PSSession]$Session,
+
+        [Parameter(Mandatory = $true)]
+        [string]$TargetDevice,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Reason
+    )
+
+    try {
+        Log "[$TargetDevice] Running SCCM cycles after $Reason..." "Yellow"
+
+        Invoke-RemoteWithRetry -Session $Session -ScriptBlock {
+            function Trigger-Cycle {
+                param(
+                    [string]$CycleName,
+                    [string]$ScheduleId
+                )
+
+                try {
+                    Write-Host "Starting SCCM cycle: $CycleName"
+                    Invoke-WmiMethod -Namespace root\ccm -Class SMS_Client -Name TriggerSchedule -ArgumentList $ScheduleId -ErrorAction Stop | Out-Null
+                    Write-Host "Completed SCCM cycle trigger: $CycleName"
+                }
+                catch {
+                    throw "Failed SCCM cycle $CycleName : $($_.Exception.Message)"
+                }
+            }
+
+            Trigger-Cycle -CycleName "Machine Policy Retrieval and Evaluation" -ScheduleId "{00000000-0000-0000-0000-000000000021}"
+            Start-Sleep -Seconds 5
+            Trigger-Cycle -CycleName "Application Deployment Evaluation" -ScheduleId "{00000000-0000-0000-0000-000000000121}"
+            Start-Sleep -Seconds 5
+            Trigger-Cycle -CycleName "Software Updates Scan Cycle" -ScheduleId "{00000000-0000-0000-0000-000000000113}"
+            Start-Sleep -Seconds 5
+            Trigger-Cycle -CycleName "Software Updates Deployment Evaluation" -ScheduleId "{00000000-0000-0000-0000-000000000108}"
+            Start-Sleep -Seconds 5
+            Trigger-Cycle -CycleName "State Message Send Cycle" -ScheduleId "{00000000-0000-0000-0000-000000000111}"
+        }
+
+        Log "[$TargetDevice] SCCM cycles completed after $Reason" "Green"
+    }
+    catch {
+        Log "[$TargetDevice] SCCM cycles failed after $Reason : $($_.Exception.Message)" "Red"
+        throw
+    }
+}
+
+# =========================
+# REBOOT SCHEDULER
+# =========================
+
+function Schedule-RemoteReboot8PM {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Management.Automation.Runspaces.PSSession]$Session,
+
+        [Parameter(Mandatory = $true)]
+        [string]$TargetDevice,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Reason
+    )
+
+    Log "[$TargetDevice] Scheduling 8 PM reboot. Reason: $Reason" "Yellow"
+
+    Invoke-RemoteWithRetry -Session $Session -ScriptBlock {
+        $rebootTime = (Get-Date).Date.AddHours(20)
+
+        if ((Get-Date) -ge $rebootTime) {
+            $rebootTime = $rebootTime.AddDays(1)
+        }
+
+        $rebootTimeString = $rebootTime.ToString("HH:mm")
+        $createOutput = & schtasks.exe /create /tn "WUAutoFix_Reboot" /tr "shutdown.exe /r /t 0" /sc once /st $rebootTimeString /ru SYSTEM /f 2>&1
+
+        if ($LASTEXITCODE -ne 0) {
+            throw "schtasks create failed with exit code $LASTEXITCODE. Output: $createOutput"
+        }
+
+        $taskQuery = & schtasks.exe /query /tn "WUAutoFix_Reboot" /v /fo LIST 2>&1
+
+        if ($LASTEXITCODE -ne 0) {
+            throw "schtasks query failed after creation. Output: $taskQuery"
+        }
+
+        Write-Host "8 PM reboot scheduled and verified for $rebootTime"
+        Write-Host $taskQuery
+    }
+
+    Log "[$TargetDevice] 8 PM reboot scheduled and verified." "Green"
+}
+
+# =========================
+# MAIN LOOP
+# =========================
+
+foreach ($device in $devices) {
+
+    Write-Host "`n==================================================" -ForegroundColor Cyan
+    Log "STARTING DEVICE: $device" "Cyan"
+
+    $connStatus = "Failed"
+    $outcome = "Success"
+    $decision = @()
+    $errorMessage = ""
+    $failureCategory = ""
+    $nextRemediation = ""
+    $postRebootRetryRequired = $false
+    $sccmClientUnhealthy = $false
+    $skipSCCMInstall = $false
+    $skipSCCMCycles = $false
+    $bitsIssueDetected = $false
+    $bitsRemediationRequired = $false
+    $bitsRemediationApplied = $false
+    $bitsDetectionSummary = ""
+    $bitsActionTaken = ""
+    $bitsActionStatus = ""
+    $skipDISMSFC = $false
+    $dismSfcMarkerLookBackDays = 3
+    $session = $null
+    $skipDevice = $false
+    $intermediaryErrorDetected = $false
+    $wuResetPerformed = $false
+    $resetSuccess = $true
+
+    $data = [ordered]@{
+        LastBoot                         = $null
+        SoftwareDistributionAge          = $null
+        Catroot2Age                      = $null
+        GroupPolicyAge                   = $null
+        SoftwareDistributionExists       = $null
+        Catroot2Exists                   = $null
+        GroupPolicyExists                = $null
+        SoftwareDistributionError        = ""
+        Catroot2Error                    = ""
+        GroupPolicyError                 = ""
+        SoftwareDistributionAttributes   = ""
+        Catroot2Attributes               = ""
+        GroupPolicyAttributes            = ""
+        FreeGB                           = $null
+        RebootPending                    = $null
+        MissingUpdates                   = $null
+        CurrentUBR                       = $null
+        KernelRevision                   = $null
+        ActualPatchLevel                 = $null
+        WindowsUpdated                   = "Unknown"
+        InstalledHotfixes                = @()
+        UpdateDetails                    = @()
+        AlreadyInstalledUpdates          = @()
+        StaleSCCMUpdateStateDetected     = $false
+        WUAHandler_80240017              = $false
+        WUAHandler_80240033              = $false
+        WUAHandler_8007045b              = $false
+        UpdatesStore_NotApplicable       = $false
+    }
+
+    try {
+        # =========================
+        # CONNECTION CHECK
+        # =========================
+
+        Log "[$device] Creating persistent remote session..." "Cyan"
+        $session = New-PSSession -ComputerName $device -Credential $cred -ErrorAction Stop
+
+        Invoke-RemoteWithRetry -Session $session -ScriptBlock {
+            hostname | Out-Null
+        }
+
+        $connStatus = "Passed"
+        Log "[$device] Connected successfully" "Green"
+
+        # =========================
+        # WUIG DATA COLLECTION
+        # =========================
+
+        Log "[$device] Collecting WUIG details and pre-remediation applicability data..." "Yellow"
+
+        $remoteData = Invoke-RemoteWithRetry -Session $session -ScriptBlock {
+            function Convert-ToHexErrorLocal {
+                param([object]$ErrorCode)
+
+                if ($null -eq $ErrorCode -or $ErrorCode -eq "") {
+                    return ""
+                }
+
+                try {
+                    return ("0x{0:X8}" -f ([int64]$ErrorCode))
+                }
+                catch {
+                    return "$ErrorCode"
+                }
+            }
+
+            function Get-FolderInfoSafe {
+                param(
+                    [string]$Path,
+                    [string]$Name
+                )
+
+                try {
+                    if (Test-Path -LiteralPath $Path -PathType Container) {
+                        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+                        return [PSCustomObject]@{
+                            Name          = $Name
+                            Path          = $Path
+                            Exists        = $true
+                            LastWriteTime = $item.LastWriteTime
+                            Error         = ""
+                            Attributes    = $item.Attributes.ToString()
+                        }
+                    }
+                    else {
+                        return [PSCustomObject]@{
+                            Name          = $Name
+                            Path          = $Path
+                            Exists        = $false
+                            LastWriteTime = $null
+                            Error         = "Folder not present at detection time"
+                            Attributes    = ""
+                        }
+                    }
+                }
+                catch {
+                    return [PSCustomObject]@{
+                        Name          = $Name
+                        Path          = $Path
+                        Exists        = $false
+                        LastWriteTime = $null
+                        Error         = $_.Exception.Message
+                        Attributes    = ""
+                    }
+                }
+            }
+
+            try { $lastBoot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime } catch { $lastBoot = $null }
+            try { $disk = Get-PSDrive C; $freeGB = [math]::Round(($disk.Free / 1GB), 2) } catch { $freeGB = $null }
+
+            try {
+                $rebootPending = (
+                    (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending") -or
+                    (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired") -or
+                    (Test-Path "HKLM:\SOFTWARE\Microsoft\CCM\RebootManagement\RebootData")
+                )
+            }
+            catch { $rebootPending = $null }
+
+            $sdInfo = Get-FolderInfoSafe -Path "$env:windir\SoftwareDistribution" -Name "SoftwareDistribution"
+            $catrootInfo = Get-FolderInfoSafe -Path "$env:windir\System32\catroot2" -Name "catroot2"
+            $gpInfo = Get-FolderInfoSafe -Path "$env:windir\System32\GroupPolicy" -Name "GroupPolicy"
+
+            try { $currentUBR = [int]((Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -Name UBR -ErrorAction Stop).UBR) } catch { $currentUBR = $null }
+            try { $kernelRevision = [int](((Get-Item -Path "$env:windir\System32\ntoskrnl.exe" -ErrorAction Stop).VersionInfo.ProductVersion).Split(".")[3]) } catch { $kernelRevision = $null }
+
+            $patchCandidates = @()
+            if ($currentUBR -ne $null) { $patchCandidates += $currentUBR }
+            if ($kernelRevision -ne $null) { $patchCandidates += $kernelRevision }
+
+            if ($patchCandidates.Count -gt 0) { $actualPatchLevel = ($patchCandidates | Measure-Object -Maximum).Maximum } else { $actualPatchLevel = $null }
+
+            try { $ccmUpdates = @(Get-WmiObject -Namespace "ROOT\ccm\ClientSDK" -Class CCM_SoftwareUpdate -ErrorAction Stop) } catch { $ccmUpdates = @() }
+            try { $installedHotfixes = @(Get-HotFix -ErrorAction Stop | Select-Object -ExpandProperty HotFixID) } catch { $installedHotfixes = @() }
+
+            $updateDetails = @()
+            foreach ($u in $ccmUpdates) {
+                $articleId = ""
+                $kb = ""
+                $errorCodeHex = ""
+
+                try { $articleId = "$($u.ArticleID)" } catch { $articleId = "" }
+                if ($articleId -and $articleId.Trim() -ne "") { $kb = "KB$articleId" }
+                try { $errorCodeHex = Convert-ToHexErrorLocal -ErrorCode $u.ErrorCode } catch { $errorCodeHex = "" }
+
+                $updateDetails += [PSCustomObject]@{
+                    Name            = "$($u.Name)"
+                    ArticleID       = $articleId
+                    KB              = $kb
+                    EvaluationState = $u.EvaluationState
+                    ComplianceState = $u.ComplianceState
+                    ErrorCode       = $u.ErrorCode
+                    ErrorCodeHex    = $errorCodeHex
+                }
+            }
+
+            $missingUpdates = $ccmUpdates.Count
+            $alreadyInstalledUpdates = @()
+
+            foreach ($update in $updateDetails) {
+                if ($update.KB -and ($installedHotfixes -contains $update.KB)) {
+                    $alreadyInstalledUpdates += [PSCustomObject]@{
+                        Name            = $update.Name
+                        ArticleID       = $update.ArticleID
+                        KB              = $update.KB
+                        EvaluationState = $update.EvaluationState
+                        ComplianceState = $update.ComplianceState
+                        ErrorCode       = $update.ErrorCode
+                        ErrorCodeHex    = $update.ErrorCodeHex
+                        Installed       = $true
+                    }
+                }
+            }
+
+            $wuaHandler_80240017 = $false
+            $wuaHandler_80240033 = $false
+            $wuaHandler_8007045b = $false
+            $updatesStore_NotApplicable = $false
+
+            try {
+                $wuaLog = "$env:windir\CCM\Logs\WUAHandler.log"
+                if (Test-Path $wuaLog) {
+                    $wuaTail = Get-Content $wuaLog -Tail 500 -ErrorAction SilentlyContinue
+                    if ($wuaTail -match "0x80240017") { $wuaHandler_80240017 = $true }
+                    if ($wuaTail -match "0x80240033") { $wuaHandler_80240033 = $true }
+                    if ($wuaTail -match "0x8007045b") { $wuaHandler_8007045b = $true }
+                }
+            }
+            catch {}
+
+            try {
+                $storeLog = "$env:windir\CCM\Logs\UpdatesStore.log"
+                if (Test-Path $storeLog) {
+                    $storeTail = Get-Content $storeLog -Tail 500 -ErrorAction SilentlyContinue
+                    if ($storeTail -match "NotApplicable|not applicable|Not Applicable") { $updatesStore_NotApplicable = $true }
+                }
+            }
+            catch {}
+
+            return @{
+                LastBoot                       = $lastBoot
+                MissingUpdates                 = $missingUpdates
+                FreeGB                         = $freeGB
+                RebootPending                  = $rebootPending
+                SoftwareDistributionAge        = $sdInfo.LastWriteTime
+                Catroot2Age                    = $catrootInfo.LastWriteTime
+                GroupPolicyAge                 = $gpInfo.LastWriteTime
+                SoftwareDistributionExists     = $sdInfo.Exists
+                Catroot2Exists                 = $catrootInfo.Exists
+                GroupPolicyExists              = $gpInfo.Exists
+                SoftwareDistributionError      = $sdInfo.Error
+                Catroot2Error                  = $catrootInfo.Error
+                GroupPolicyError               = $gpInfo.Error
+                SoftwareDistributionAttributes = $sdInfo.Attributes
+                Catroot2Attributes             = $catrootInfo.Attributes
+                GroupPolicyAttributes          = $gpInfo.Attributes
+                CurrentUBR                     = $currentUBR
+                KernelRevision                 = $kernelRevision
+                ActualPatchLevel               = $actualPatchLevel
+                InstalledHotfixes              = $installedHotfixes
+                UpdateDetails                  = $updateDetails
+                AlreadyInstalledUpdates        = $alreadyInstalledUpdates
+                WUAHandler_80240017            = $wuaHandler_80240017
+                WUAHandler_80240033            = $wuaHandler_80240033
+                WUAHandler_8007045b            = $wuaHandler_8007045b
+                UpdatesStore_NotApplicable     = $updatesStore_NotApplicable
+            }
+        }
+
+        foreach ($key in $remoteData.Keys) {
+            if ($data.Contains($key)) { $data[$key] = $remoteData[$key] }
+        }
+
+        $data.InstalledHotfixes = @($remoteData.InstalledHotfixes)
+        $data.UpdateDetails = @($remoteData.UpdateDetails)
+        $data.AlreadyInstalledUpdates = @($remoteData.AlreadyInstalledUpdates)
+
+        if ($data.ActualPatchLevel -ne $null -and [int]$data.ActualPatchLevel -ge $IntendedVersion) { $data.WindowsUpdated = "Yes" } else { $data.WindowsUpdated = "No" }
+        if ($data.AlreadyInstalledUpdates -and $data.AlreadyInstalledUpdates.Count -gt 0) { $data.StaleSCCMUpdateStateDetected = $true }
+
+        $installedKbListForLog = ""
+        if ($data.AlreadyInstalledUpdates -and $data.AlreadyInstalledUpdates.Count -gt 0) {
+            $installedKbListForLog = ($data.AlreadyInstalledUpdates | ForEach-Object { $_.KB } | Sort-Object -Unique) -join ","
+        }
+
+        Log "[$device] WUIG collected. PendingUpdates=$($data.MissingUpdates), PendingReboot=$($data.RebootPending), FreeGB=$($data.FreeGB), ActualPatchLevel=$($data.ActualPatchLevel), Intended=$IntendedVersion, WindowsUpdated=$($data.WindowsUpdated), StaleSCCMState=$($data.StaleSCCMUpdateStateDetected), InstalledSCCMKBs=$installedKbListForLog" "White"
+
+        # ============================================================
+        # PRE-REMEDIATION SAFETY GATES
+        # ============================================================
+
+        if ($data.StaleSCCMUpdateStateDetected) {
+            $skipDevice = $true
+            Add-Decision ([ref]$decision) "AlreadyInstalled_StaleSCCMState"
+            $outcome = "Success"
+
+            $installedKbList = ($data.AlreadyInstalledUpdates | ForEach-Object { $_.KB } | Sort-Object -Unique) -join ","
+            Log "[$device] Pre-remediation gate matched: SCCM ClientSDK lists update(s), but same KB(s) are already installed: $installedKbList. Skipping WUReset/DISM/SFC/SCCMInstall." "Green"
+
+            if ($data.WUAHandler_80240017) { Add-Decision ([ref]$decision) "WUAHandler_80240017" }
+            if ($data.WUAHandler_80240033) { Add-Decision ([ref]$decision) "WUAHandler_80240033" }
+            if ($data.UpdatesStore_NotApplicable) { Add-Decision ([ref]$decision) "UpdatesStore_NotApplicable" }
+
+            if (-not $skipSCCMCycles) {
+                try {
+                    Invoke-SCCMCycles -Session $session -TargetDevice $device -Reason "Already installed KB / stale SCCM update state"
+                    Add-Decision ([ref]$decision) "SCCMRefreshCyclesOnly"
+                }
+                catch {
+                    if (Is-SCCMWMIHealthError -Message $_.Exception.Message) {
+                        $sccmClientUnhealthy = $true
+                        $skipSCCMCycles = $true
+                        $skipSCCMInstall = $true
+                        $failureCategory = "SCCMClientWMIHealthIssue"
+                        $nextRemediation = "WMI Reset Required"
+                        Add-Decision ([ref]$decision) "SCCMClientWMIHealthIssue"
+                    }
+                    else {
+                        $outcome = "Failed"
+                        Add-Decision ([ref]$decision) "SCCMRefreshCyclesFailed"
+                    }
+                    $errorMessage += "SCCM refresh cycles failed after stale state detection: $($_.Exception.Message); "
+                }
+            }
+        }
+
+        if (-not $skipDevice -and $data.ActualPatchLevel -ne $null -and [int]$data.ActualPatchLevel -ge $IntendedVersion) {
+            $skipDevice = $true
+            Add-Decision ([ref]$decision) "Updated"
+            $outcome = "Success"
+            Log "[$device] Device is already on or above intended Windows version. ActualPatchLevel=$($data.ActualPatchLevel), Intended=$IntendedVersion. Skipping remediation." "Green"
+
+            if (-not $skipSCCMCycles) {
+                try {
+                    Invoke-SCCMCycles -Session $session -TargetDevice $device -Reason "Already on intended UBR/build"
+                    Add-Decision ([ref]$decision) "SCCMRefreshCyclesOnly"
+                }
+                catch {
+                    if (Is-SCCMWMIHealthError -Message $_.Exception.Message) {
+                        $sccmClientUnhealthy = $true
+                        $skipSCCMCycles = $true
+                        $skipSCCMInstall = $true
+                        $failureCategory = "SCCMClientWMIHealthIssue"
+                        $nextRemediation = "WMI Reset Required"
+                        Add-Decision ([ref]$decision) "SCCMClientWMIHealthIssue"
+                    }
+                    else {
+                        $outcome = "Failed"
+                        Add-Decision ([ref]$decision) "SCCMRefreshCyclesFailed"
+                    }
+                    $errorMessage += "SCCM refresh cycles failed after updated-build detection: $($_.Exception.Message); "
+                }
+            }
+        }
+
+        if (-not $skipDevice) {
+
+            # =========================
+            # DECISION FLAGS
+            # =========================
+
+            if ($data.LastBoot) { $bootAgeHours = ((Get-Date) - $data.LastBoot).TotalHours } else { $bootAgeHours = 0 }
+
+            $uptimeMoreThan8Hours = $bootAgeHours -gt 8
+            $sdOlderThan3Days = $false
+            $catrootOlderThan3Days = $false
+            $gpOlderThan3Days = $false
+            $sdNewerThan3Days = $false
+
+            if ($data.SoftwareDistributionAge) {
+                $sdOlderThan3Days = ((Get-Date) - $data.SoftwareDistributionAge).Days -gt 3
+                $sdNewerThan3Days = ((Get-Date) - $data.SoftwareDistributionAge).Days -le 3
+            }
+
+            if ($data.Catroot2Age) { $catrootOlderThan3Days = ((Get-Date) - $data.Catroot2Age).Days -gt 3 }
+            if ($data.GroupPolicyAge) { $gpOlderThan3Days = ((Get-Date) - $data.GroupPolicyAge).Days -gt 3 }
+
+            $wuResetNeeded = ($sdOlderThan3Days -or $catrootOlderThan3Days -or $gpOlderThan3Days)
+
+            # ============================================================
+            # BITS DETECTION
+            # Runs during the same decision stage as WUReset requirement.
+            # If sustained/fatal BITS issue is detected, BITS remediation takes over the WUReset remediation slot.
+            # ============================================================
+
+            try {
+                Log "[$device] Checking BITS sustained/fatal error state..." "Yellow"
+
+                $bitsDetection = Invoke-RemoteWithRetry -Session $session -NoRetry -ScriptBlock {
+                    $LookBackHours = 24
+                    $TransientThreshold = 3
+                    $MarkerLookBackDays = 3
+                    $BaseFolder = "C:\ProgramData\WURepair\BITS"
+                    $MarkerFile = Join-Path $BaseFolder ".BITSInitialRemediation.marker"
+
+                    function Test-BITSErrorStateEmbedded {
+                        $DetectionResult = [PSCustomObject]@{
+                            ComputerName              = $env:COMPUTERNAME
+                            CurrentTransientJobCount  = 0
+                            CurrentFatalJobCount      = 0
+                            RecentBitsErrorEventCount = 0
+                            FinalFlag                 = "No BITS Error Detected"
+                            Details                   = ""
+                            CheckedAt                 = Get-Date
+                        }
+
+                        try {
+                            Write-Host "Checking current BITS jobs..."
+                            $BitsJobs = Get-BitsTransfer -AllUsers -ErrorAction SilentlyContinue | Select-Object DisplayName, JobState, ErrorContext, InternalErrorCode, ErrorDescription, ErrorContextDescription, CreationTime, TransferCompletionTime
+
+                            if ($BitsJobs) {
+                                $TransientJobs = $BitsJobs | Where-Object { $_.JobState -eq "TransientError" }
+                                $FatalJobs = $BitsJobs | Where-Object { $_.JobState -eq "Error" }
+                                $DetectionResult.CurrentTransientJobCount = @($TransientJobs).Count
+                                $DetectionResult.CurrentFatalJobCount = @($FatalJobs).Count
+                            }
+                        }
+                        catch {
+                            $DetectionResult.Details += "Failed to query current BITS jobs. Error: $($_.Exception.Message) "
+                        }
+
+                        try {
+                            Write-Host "Checking BITS event log history for last $LookBackHours hours..."
+                            $StartTime = (Get-Date).AddHours(-$LookBackHours)
+                            $BitsEvents = Get-WinEvent -FilterHashtable @{ LogName = "Microsoft-Windows-Bits-Client/Operational"; StartTime = $StartTime } -ErrorAction SilentlyContinue | Where-Object { $_.LevelDisplayName -in @("Error", "Warning") }
+                            $DetectionResult.RecentBitsErrorEventCount = @($BitsEvents).Count
+                        }
+                        catch {
+                            $DetectionResult.Details += "Unable to read BITS event log. Error: $($_.Exception.Message) "
+                        }
+
+                        if ($DetectionResult.CurrentFatalJobCount -gt 0) {
+                            $DetectionResult.FinalFlag = "BITS Fatal Error"
+                            $DetectionResult.Details += "One or more current BITS jobs are in Error state."
+                        }
+                        elseif ($DetectionResult.CurrentTransientJobCount -ge $TransientThreshold -or $DetectionResult.RecentBitsErrorEventCount -ge $TransientThreshold) {
+                            $DetectionResult.FinalFlag = "BITS Transient Error - Sustained"
+                            $DetectionResult.Details += "Repeated BITS transient/error events detected within last $LookBackHours hours."
+                        }
+                        elseif ($DetectionResult.CurrentTransientJobCount -gt 0) {
+                            $DetectionResult.FinalFlag = "BITS Transient Error - Temporary"
+                            $DetectionResult.Details += "BITS transient error detected, but recurrence is below threshold."
+                        }
+                        else {
+                            $DetectionResult.FinalFlag = "No BITS Error Detected"
+                            $DetectionResult.Details += "No current fatal or sustained transient BITS issue detected."
+                        }
+
+                        return $DetectionResult
+                    }
+
+                    function Get-BITSInitialRemediationMarkerEmbedded {
+                        param([int]$LookBackDays = 3)
+
+                        $MarkerResult = [PSCustomObject]@{
+                            MarkerFound       = $false
+                            MarkerPath        = $MarkerFile
+                            LastRunTime       = $null
+                            RunWithinLookback = $false
+                            LookBackDays      = $LookBackDays
+                            Status            = "Not Found"
+                        }
+
+                        if (Test-Path $MarkerFile) {
+                            $FileItem = Get-Item $MarkerFile -Force
+                            $MarkerResult.MarkerFound = $true
+                            $MarkerResult.LastRunTime = $FileItem.LastWriteTime
+
+                            if ($FileItem.LastWriteTime -ge (Get-Date).AddDays(-$LookBackDays)) {
+                                $MarkerResult.RunWithinLookback = $true
+                                $MarkerResult.Status = "Initial remediation marker found within last $LookBackDays days."
+                            }
+                            else {
+                                $MarkerResult.Status = "Marker found, but older than $LookBackDays days."
+                            }
+                        }
+
+                        return $MarkerResult
+                    }
+
+                    $Detection = Test-BITSErrorStateEmbedded
+                    $Marker = Get-BITSInitialRemediationMarkerEmbedded -LookBackDays $MarkerLookBackDays
+                    $BITSIssueDetected = ($Detection.FinalFlag -eq "BITS Transient Error - Sustained" -or $Detection.FinalFlag -eq "BITS Fatal Error")
+
+                    return [PSCustomObject]@{
+                        BITSIssueDetected         = $BITSIssueDetected
+                        DetectionFlag             = $Detection.FinalFlag
+                        CurrentTransientJobCount  = $Detection.CurrentTransientJobCount
+                        CurrentFatalJobCount      = $Detection.CurrentFatalJobCount
+                        RecentBitsErrorEventCount = $Detection.RecentBitsErrorEventCount
+                        DetectionDetails          = $Detection.Details
+                        MarkerWithinLast3Days     = $Marker.RunWithinLookback
+                        MarkerFound               = $Marker.MarkerFound
+                        MarkerLastRunTime         = $Marker.LastRunTime
+                        MarkerPath                = $Marker.MarkerPath
+                    }
+                }
+
+                $bitsIssueDetected = [bool]$bitsDetection.BITSIssueDetected
+                $bitsRemediationRequired = $bitsIssueDetected
+                $bitsDetectionSummary = "BITS Detection=$($bitsDetection.DetectionFlag); TransientJobs=$($bitsDetection.CurrentTransientJobCount); FatalJobs=$($bitsDetection.CurrentFatalJobCount); RecentEvents=$($bitsDetection.RecentBitsErrorEventCount); Details=$($bitsDetection.DetectionDetails)"
+
+                if ($bitsIssueDetected) {
+                    Add-Decision ([ref]$decision) $bitsDetection.DetectionFlag
+                    $errorMessage += "$bitsDetectionSummary; "
+                    Log "[$device] BITS remediation required. $bitsDetectionSummary" "Yellow"
+                }
+                else {
+                    Log "[$device] No sustained/fatal BITS remediation required. Detection=$($bitsDetection.DetectionFlag)" "Green"
+                }
+            }
+            catch {
+                Add-Decision ([ref]$decision) "BITSDetectionFailed"
+                $errorMessage += "BITS detection failed: $($_.Exception.Message); "
+                Log "[$device] BITS detection failed: $($_.Exception.Message)" "Red"
+            }
+
+            if ($data.RebootPending -eq $true) {
+                Log "[$device] Pending reboot detected at WUIG stage. DISM/SFC and SCCM install will be skipped. Reboot will be scheduled." "Yellow"
+                Add-Decision ([ref]$decision) "PendingRebootDetected"
+            }
+
+            # ============================================================
+            # STEP 1A: BITS REMEDIATION TAKES OVER WURESET SLOT WHEN REQUIRED
+            # ============================================================
+
+            if ($bitsRemediationRequired) {
+                Log "[$device] BITS remediation required. BITS workflow will take over WUReset remediation slot. WUResetNeeded=$wuResetNeeded" "Yellow"
+
+                try {
+                    $bitsRemediationResult = Invoke-RemoteWithRetry -Session $session -NoRetry -ScriptBlock {
+                        $LookBackHours = 24
+                        $TransientThreshold = 3
+                        $MarkerLookBackDays = 3
+                        $BaseFolder = "C:\ProgramData\WURepair\BITS"
+                        $MarkerFile = Join-Path $BaseFolder ".BITSInitialRemediation.marker"
+                        $ApplyInteractiveServiceType = $false
+
+                        function Test-BITSErrorStateEmbedded {
+                            $DetectionResult = [PSCustomObject]@{
+                                ComputerName              = $env:COMPUTERNAME
+                                CurrentTransientJobCount  = 0
+                                CurrentFatalJobCount      = 0
+                                RecentBitsErrorEventCount = 0
+                                FinalFlag                 = "No BITS Error Detected"
+                                Details                   = ""
+                                CheckedAt                 = Get-Date
+                            }
+
+                            try {
+                                $BitsJobs = Get-BitsTransfer -AllUsers -ErrorAction SilentlyContinue | Select-Object DisplayName, JobState, ErrorContext, InternalErrorCode, ErrorDescription, ErrorContextDescription, CreationTime, TransferCompletionTime
+                                if ($BitsJobs) {
+                                    $TransientJobs = $BitsJobs | Where-Object { $_.JobState -eq "TransientError" }
+                                    $FatalJobs = $BitsJobs | Where-Object { $_.JobState -eq "Error" }
+                                    $DetectionResult.CurrentTransientJobCount = @($TransientJobs).Count
+                                    $DetectionResult.CurrentFatalJobCount = @($FatalJobs).Count
+                                }
+                            }
+                            catch {
+                                $DetectionResult.Details += "Failed to query current BITS jobs. Error: $($_.Exception.Message) "
+                            }
+
+                            try {
+                                $StartTime = (Get-Date).AddHours(-$LookBackHours)
+                                $BitsEvents = Get-WinEvent -FilterHashtable @{ LogName = "Microsoft-Windows-Bits-Client/Operational"; StartTime = $StartTime } -ErrorAction SilentlyContinue | Where-Object { $_.LevelDisplayName -in @("Error", "Warning") }
+                                $DetectionResult.RecentBitsErrorEventCount = @($BitsEvents).Count
+                            }
+                            catch {
+                                $DetectionResult.Details += "Unable to read BITS event log. Error: $($_.Exception.Message) "
+                            }
+
+                            if ($DetectionResult.CurrentFatalJobCount -gt 0) {
+                                $DetectionResult.FinalFlag = "BITS Fatal Error"
+                                $DetectionResult.Details += "One or more current BITS jobs are in Error state."
+                            }
+                            elseif ($DetectionResult.CurrentTransientJobCount -ge $TransientThreshold -or $DetectionResult.RecentBitsErrorEventCount -ge $TransientThreshold) {
+                                $DetectionResult.FinalFlag = "BITS Transient Error - Sustained"
+                                $DetectionResult.Details += "Repeated BITS transient/error events detected within last $LookBackHours hours."
+                            }
+                            elseif ($DetectionResult.CurrentTransientJobCount -gt 0) {
+                                $DetectionResult.FinalFlag = "BITS Transient Error - Temporary"
+                                $DetectionResult.Details += "BITS transient error detected, but recurrence is below threshold."
+                            }
+                            else {
+                                $DetectionResult.FinalFlag = "No BITS Error Detected"
+                                $DetectionResult.Details += "No current fatal or sustained transient BITS issue detected."
+                            }
+
+                            return $DetectionResult
+                        }
+
+                        function Get-BITSInitialRemediationMarkerEmbedded {
+                            param([int]$LookBackDays = 3)
+
+                            $MarkerResult = [PSCustomObject]@{
+                                MarkerFound       = $false
+                                MarkerPath        = $MarkerFile
+                                LastRunTime       = $null
+                                RunWithinLookback = $false
+                                LookBackDays      = $LookBackDays
+                                Status            = "Not Found"
+                            }
+
+                            if (Test-Path $MarkerFile) {
+                                $FileItem = Get-Item $MarkerFile -Force
+                                $MarkerResult.MarkerFound = $true
+                                $MarkerResult.LastRunTime = $FileItem.LastWriteTime
+                                if ($FileItem.LastWriteTime -ge (Get-Date).AddDays(-$LookBackDays)) {
+                                    $MarkerResult.RunWithinLookback = $true
+                                    $MarkerResult.Status = "Initial remediation marker found within last $LookBackDays days."
+                                }
+                                else {
+                                    $MarkerResult.Status = "Marker found, but older than $LookBackDays days."
+                                }
+                            }
+                            return $MarkerResult
+                        }
+
+                        function Set-BITSInitialRemediationMarkerEmbedded {
+                            param([string]$Status = "Completed")
+
+                            if (-not (Test-Path $BaseFolder)) {
+                                New-Item -Path $BaseFolder -ItemType Directory -Force | Out-Null
+                            }
+
+                            $MarkerContent = @(
+                                "ComputerName=$env:COMPUTERNAME",
+                                "InitialRemediationStatus=$Status",
+                                "InitialRemediationLastRun=$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')",
+                                "RemediationType=BITS Initial Remediation",
+                                "MarkerLocation=$MarkerFile"
+                            )
+                            Set-Content -Path $MarkerFile -Value $MarkerContent -Force
+                            $FileItem = Get-Item $MarkerFile -Force
+                            $FileItem.Attributes = $FileItem.Attributes -bor [System.IO.FileAttributes]::Hidden
+                            $FolderItem = Get-Item $BaseFolder -Force
+                            $FolderItem.Attributes = $FolderItem.Attributes -bor [System.IO.FileAttributes]::Hidden
+                        }
+
+
+                        function Ensure-BITSServiceStoppedEmbedded {
+                            param(
+                                [string]$ServiceName,
+                                [int]$TimeoutSeconds = 90
+                            )
+
+                            try {
+                                $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+                                if (-not $svc) {
+                                    Write-Host "$ServiceName service not found. Continuing."
+                                    return $true
+                                }
+
+                                if ($svc.Status -eq "Stopped") {
+                                    Write-Host "$ServiceName already stopped"
+                                    return $true
+                                }
+
+                                Write-Host "Stopping service: $ServiceName"
+                                Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
+
+                                $elapsed = 0
+                                while ($elapsed -lt $TimeoutSeconds) {
+                                    $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+                                    if (-not $svc -or $svc.Status -eq "Stopped") {
+                                        Write-Host "$ServiceName stopped"
+                                        return $true
+                                    }
+
+                                    Start-Sleep -Seconds 3
+                                    $elapsed += 3
+                                }
+
+                                Write-Host "$ServiceName still not stopped after wait. Attempting process kill if service has active ProcessId."
+                                $svcObj = Get-WmiObject Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
+                                if ($svcObj -and $svcObj.ProcessId -ne 0) {
+                                    Stop-Process -Id $svcObj.ProcessId -Force -ErrorAction SilentlyContinue
+                                }
+
+                                Start-Sleep -Seconds 5
+                                $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+                                if ($svc -and $svc.Status -ne "Stopped") {
+                                    Write-Host "$ServiceName could not be stopped within timeout"
+                                    return $false
+                                }
+
+                                Write-Host "$ServiceName stopped"
+                                return $true
+                            }
+                            catch {
+                                Write-Host "Warning: Ensure stop failed for $ServiceName. Error: $($_.Exception.Message)"
+                                return $false
+                            }
+                        }
+
+                        function Start-BITSServiceAndVerifyEmbedded {
+                            param(
+                                [string]$ServiceName,
+                                [int]$TimeoutSeconds = 120
+                            )
+
+                            try {
+                                $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+                                if (-not $svc) {
+                                    Write-Host "$ServiceName service not found. Continuing."
+                                    return $true
+                                }
+
+                                if ($svc.Status -ne "Running") {
+                                    Write-Host "Starting service: $ServiceName"
+                                    Start-Service -Name $ServiceName -ErrorAction SilentlyContinue
+                                }
+                                else {
+                                    Write-Host "$ServiceName already running"
+                                    return $true
+                                }
+
+                                $elapsed = 0
+                                while ($elapsed -lt $TimeoutSeconds) {
+                                    $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+                                    if ($svc -and $svc.Status -eq "Running") {
+                                        Write-Host "Started service: $ServiceName"
+                                        return $true
+                                    }
+
+                                    Start-Sleep -Seconds 5
+                                    $elapsed += 5
+                                }
+
+                                Write-Host "Warning: $ServiceName did not return to Running within timeout"
+                                return $false
+                            }
+                            catch {
+                                Write-Host "Warning: Could not start $ServiceName. Error: $($_.Exception.Message)"
+                                return $false
+                            }
+                        }
+
+                        function Invoke-BITSInitialRemediationEmbedded {
+                            $TimeStamp = Get-Date -Format "yyyyMMdd_HHmmss"
+                            $RemediationResult = [PSCustomObject]@{ Action = "Initial BITS Remediation"; Status = "Not Started"; Message = "" }
+
+                            try {
+                                Write-Host "Starting Initial BITS Remediation..."
+                                # Stop ccmexec first because SCCM client can hold or recreate BITS jobs / Downloader handles.
+                                $ServicesToStop = @("ccmexec", "bits", "wuauserv", "cryptsvc")
+                                foreach ($ServiceName in $ServicesToStop) {
+                                    [void](Ensure-BITSServiceStoppedEmbedded -ServiceName $ServiceName -TimeoutSeconds 90)
+                                }
+
+                                Start-Sleep -Seconds 5
+
+                                try {
+                                    Write-Host "Running bitsadmin.exe /reset /allusers..."
+                                    $BitsAdminProcess = Start-Process -FilePath "bitsadmin.exe" -ArgumentList "/reset /allusers" -Wait -NoNewWindow -PassThru -ErrorAction Stop
+                                    Write-Host "bitsadmin reset completed. ExitCode: $($BitsAdminProcess.ExitCode)"
+                                }
+                                catch { Write-Host "Warning: bitsadmin reset failed. Error: $($_.Exception.Message)" }
+
+                                Start-Sleep -Seconds 3
+
+                                $FolderRenameFailures = @()
+                                $FoldersToRename = @(
+                                    @{ Path = "$env:SystemRoot\SoftwareDistribution"; NewName = "SoftwareDistribution.old_$TimeStamp" },
+                                    @{ Path = "$env:ALLUSERSPROFILE\Microsoft\Network\Downloader"; NewName = "Downloader.old_$TimeStamp" },
+                                    @{ Path = "$env:SystemRoot\System32\catroot2"; NewName = "catroot2.old_$TimeStamp" }
+                                )
+
+                                foreach ($Folder in $FoldersToRename) {
+                                    $Path = $Folder.Path
+                                    $NewName = $Folder.NewName
+                                    if (Test-Path $Path) {
+                                        try {
+                                            Write-Host "Renaming folder: $Path"
+                                            Rename-Item -Path $Path -NewName $NewName -Force -ErrorAction Stop
+                                            Write-Host "Renamed to: $NewName"
+                                        }
+                                        catch {
+                                            if ($Path -like "*\Downloader") {
+                                                $failureMessage = "BITSDownloaderRenameFailed: Failed to rename $Path. Error: $($_.Exception.Message)"
+                                            }
+                                            else {
+                                                $failureMessage = "BITSFolderRenameFailed: Failed to rename $Path. Error: $($_.Exception.Message)"
+                                            }
+
+                                            $FolderRenameFailures += $failureMessage
+                                            Write-Host "Warning: $failureMessage"
+                                        }
+                                    }
+                                    else { Write-Host "Folder not found, skipping: $Path" }
+                                }
+
+                                Start-Sleep -Seconds 5
+
+                                $ServicesToStart = @("cryptsvc", "wuauserv", "bits", "ccmexec")
+                                foreach ($ServiceName in $ServicesToStart) {
+                                    [void](Start-BITSServiceAndVerifyEmbedded -ServiceName $ServiceName -TimeoutSeconds 120)
+                                }
+
+                                if ($FolderRenameFailures.Count -gt 0) {
+                                    $RemediationResult.Status = "Failed"
+                                    $RemediationResult.Message = "Initial BITS remediation completed with folder rename failure(s): $($FolderRenameFailures -join ' | ')"
+                                }
+                                else {
+                                    $RemediationResult.Status = "Completed"
+                                    $RemediationResult.Message = "Initial BITS remediation completed. Services restarted, BITS queue reset, and folders renamed."
+                                }
+                            }
+                            catch {
+                                $RemediationResult.Status = "Failed"
+                                $RemediationResult.Message = $_.Exception.Message
+                            }
+
+                            return $RemediationResult
+                        }
+
+                        function Invoke-BITSServiceConfigRepairEmbedded {
+                            $RepairResult = [PSCustomObject]@{ Action = "SC Config BITS Repair"; Status = "Not Started"; Message = "" }
+
+                            try {
+                                Write-Host "Starting SC Config BITS repair workflow..."
+                                # Stop ccmexec first because SCCM client can hold or recreate BITS jobs during config repair.
+                                $ServicesToStop = @("ccmexec", "bits", "wuauserv", "cryptsvc")
+                                foreach ($ServiceName in $ServicesToStop) {
+                                    [void](Ensure-BITSServiceStoppedEmbedded -ServiceName $ServiceName -TimeoutSeconds 90)
+                                }
+
+                                Start-Sleep -Seconds 5
+
+                                $ScCommands = @(
+                                    'config bits binPath= "%SystemRoot%\System32\svchost.exe -k netsvcs -p"',
+                                    'config bits depend= RpcSs/EventSystem',
+                                    'config bits start= delayed-auto',
+                                    'config bits error= normal',
+                                    'config bits obj= LocalSystem',
+                                    'privs bits SeCreateGlobalPrivilege/SeImpersonatePrivilege/SeTcbPrivilege/SeAssignPrimaryTokenPrivilege/SeIncreaseQuotaPrivilege',
+                                    'sidtype bits unrestricted',
+                                    'failure bits reset= 86400 actions= restart/60000/restart/120000'
+                                )
+
+                                foreach ($Command in $ScCommands) {
+                                    try { Write-Host "Running: sc.exe $Command"; $Output = & sc.exe $Command 2>&1; Write-Host $Output }
+                                    catch { Write-Host "Warning: Failed running sc.exe $Command. Error: $($_.Exception.Message)" }
+                                }
+
+                                if ($ApplyInteractiveServiceType -eq $true) {
+                                    try { Write-Host "Applying interactive service type because ApplyInteractiveServiceType is enabled."; $Output = & sc.exe config bits type= interact 2>&1; Write-Host $Output }
+                                    catch { Write-Host "Warning: Failed to apply interactive service type. Error: $($_.Exception.Message)" }
+                                }
+                                else {
+                                    Write-Host "Skipped: sc.exe config bits type= interact"
+                                    Write-Host "Reason: Interactive service type is disabled by default for enterprise safety."
+                                }
+
+                                Start-Sleep -Seconds 5
+
+                                $ServicesToStart = @("cryptsvc", "wuauserv", "bits", "ccmexec")
+                                foreach ($ServiceName in $ServicesToStart) {
+                                    [void](Start-BITSServiceAndVerifyEmbedded -ServiceName $ServiceName -TimeoutSeconds 120)
+                                }
+
+                                $RepairResult.Status = "Completed"
+                                $RepairResult.Message = "SC Config BITS repair workflow completed."
+                            }
+                            catch {
+                                $RepairResult.Status = "Failed"
+                                $RepairResult.Message = $_.Exception.Message
+                            }
+
+                            return $RepairResult
+                        }
+
+                        $Detection = Test-BITSErrorStateEmbedded
+                        $Marker = Get-BITSInitialRemediationMarkerEmbedded -LookBackDays $MarkerLookBackDays
+                        $BITSIssueDetected = ($Detection.FinalFlag -eq "BITS Transient Error - Sustained" -or $Detection.FinalFlag -eq "BITS Fatal Error")
+
+                        $FinalActionTaken = "No Remediation"
+                        $FinalStatus = "No BITS Sustained/Fatal Error"
+                        $FinalMessage = $Detection.Details
+
+                        if ($BITSIssueDetected) {
+                            if ($Marker.RunWithinLookback -eq $true) {
+                                Write-Host "BITS issue still detected and initial remediation already ran within last $MarkerLookBackDays days. Moving to SC Config BITS Repair workflow."
+                                $Repair = Invoke-BITSServiceConfigRepairEmbedded
+                                $FinalActionTaken = $Repair.Action
+                                $FinalStatus = $Repair.Status
+                                $FinalMessage = $Repair.Message
+                            }
+                            else {
+                                Write-Host "BITS issue detected. Running Initial BITS Remediation."
+                                $Remediation = Invoke-BITSInitialRemediationEmbedded
+                                if ($Remediation.Status -eq "Completed") { Set-BITSInitialRemediationMarkerEmbedded -Status "Completed" }
+                                else { Set-BITSInitialRemediationMarkerEmbedded -Status "Failed" }
+                                $FinalActionTaken = $Remediation.Action
+                                $FinalStatus = $Remediation.Status
+                                $FinalMessage = $Remediation.Message
+                            }
+                        }
+
+                        return [PSCustomObject]@{
+                            BITSIssueDetected         = $BITSIssueDetected
+                            DetectionFlag             = $Detection.FinalFlag
+                            CurrentTransientJobCount  = $Detection.CurrentTransientJobCount
+                            CurrentFatalJobCount      = $Detection.CurrentFatalJobCount
+                            RecentBitsErrorEventCount = $Detection.RecentBitsErrorEventCount
+                            DetectionDetails          = $Detection.Details
+                            MarkerWithinLast3Days     = $Marker.RunWithinLookback
+                            ActionTaken               = $FinalActionTaken
+                            ActionStatus              = $FinalStatus
+                            Message                   = $FinalMessage
+                        }
+                    }
+
+                    $bitsRemediationApplied = $true
+                    $bitsActionTaken = $bitsRemediationResult.ActionTaken
+                    $bitsActionStatus = $bitsRemediationResult.ActionStatus
+                    Add-Decision ([ref]$decision) $bitsRemediationResult.ActionTaken
+                    Add-Decision ([ref]$decision) "BITSRemediationTookOverWUResetSlot"
+                    $errorMessage += "BITS Detection: $($bitsRemediationResult.DetectionFlag); TransientJobs=$($bitsRemediationResult.CurrentTransientJobCount); FatalJobs=$($bitsRemediationResult.CurrentFatalJobCount); RecentEvents=$($bitsRemediationResult.RecentBitsErrorEventCount); Action=$($bitsRemediationResult.ActionTaken); Status=$($bitsRemediationResult.ActionStatus); Message=$($bitsRemediationResult.Message); "
+
+                    if ($bitsRemediationResult.ActionStatus -eq "Completed") {
+                        $wuResetPerformed = $true
+                        $resetSuccess = $true
+                        Log "[$device] BITS remediation completed and took over WUReset slot. Action=$($bitsRemediationResult.ActionTaken)" "Green"
+
+                        if (-not $skipSCCMCycles) {
+                            Log "[$device] Waiting 60 seconds after BITS remediation before SCCM cycles..." "Yellow"
+                            Start-Sleep -Seconds 60
+                            try {
+                                Invoke-SCCMCycles -Session $session -TargetDevice $device -Reason "BITS remediation"
+                            }
+                            catch {
+                                if (Is-SCCMWMIHealthError -Message $_.Exception.Message) {
+                                    Add-Decision ([ref]$decision) "SCCMClientWMIHealthIssue"
+                                    $failureCategory = "SCCMClientWMIHealthIssue"
+                                    $nextRemediation = "WMI Reset Required"
+                                    $sccmClientUnhealthy = $true
+                                    $skipSCCMCycles = $true
+                                    $skipSCCMInstall = $true
+                                    $outcome = "Failed"
+                                    $intermediaryErrorDetected = $true
+                                    $errorMessage += "SCCM WMI health issue after BITS remediation: $($_.Exception.Message); "
+                                    Log "[$device] SCCMClientWMIHealthIssue detected after BITS remediation. Skipping SCCM install." "Red"
+                                }
+                                else { throw }
+                            }
+                        }
+                    }
+                    else {
+                        Add-Decision ([ref]$decision) "BITSRemediationFailed"
+                        $resetSuccess = $false
+                        $outcome = "Failed"
+                        $intermediaryErrorDetected = $true
+                        if ($bitsRemediationResult.Message -match "BITSDownloaderRenameFailed") {
+                            Add-Decision ([ref]$decision) "BITSDownloaderRenameFailed"
+                            $nextRemediation = "Manual BITS Downloader Rename Required"
+                        }
+                        else {
+                            $nextRemediation = "BITS Manual Repair Required"
+                        }
+                        $errorMessage += "BITS remediation failed: $($bitsRemediationResult.Message); "
+                        Log "[$device] BITS remediation failed: $($bitsRemediationResult.Message)" "Red"
+                    }
+                }
+                catch {
+                    Add-Decision ([ref]$decision) "BITSRemediationFailed"
+                    $resetSuccess = $false
+                    $outcome = "Failed"
+                    $intermediaryErrorDetected = $true
+                    $nextRemediation = "BITS Manual Repair Required"
+                    $errorMessage += "BITS remediation failed: $($_.Exception.Message); "
+                    Log "[$device] BITS remediation failed: $($_.Exception.Message)" "Red"
+                }
+            }
+
+            # ============================================================
+            # STEP 1B: CHECKPOINT-AWARE + PROGRESS-AWARE WURESET
+            # ============================================================
+
+            if ($wuResetNeeded -and -not $bitsRemediationRequired) {
+                Log "[$device] WUReset required. Reason: SDOlder=$sdOlderThan3Days, CatrootOlder=$catrootOlderThan3Days, GPOlder=$gpOlderThan3Days" "Yellow"
+
+                try {
+                    # NoRetry is intentional. If folder lock/timeout occurs, classify, schedule reboot, and stop WUReset attempts in this same session.
+                    $wuResetResult = Invoke-RemoteWithRetry -Session $session -NoRetry -ScriptBlock {
+                        function New-Result {
+                            param(
+                                [string]$Status = "Success",
+                                [string]$FailureCategory = "",
+                                [string]$Message = "",
+                                [string]$NextRemediation = "",
+                                [bool]$PostRebootRetryRequired = $false,
+                                [bool]$SCCMClientUnhealthy = $false,
+                                [bool]$SkipSCCMInstall = $false,
+                                [bool]$SkipSCCMCycles = $false
+                            )
+
+                            return [PSCustomObject]@{
+                                Status                  = $Status
+                                FailureCategory         = $FailureCategory
+                                Message                 = $Message
+                                NextRemediation         = $NextRemediation
+                                PostRebootRetryRequired = $PostRebootRetryRequired
+                                SCCMClientUnhealthy     = $SCCMClientUnhealthy
+                                SkipSCCMInstall         = $SkipSCCMInstall
+                                SkipSCCMCycles          = $SkipSCCMCycles
+                            }
+                        }
+
+                        function Clear-AttributesSafe {
+                            param([string]$Path)
+                            try {
+                                if (Test-Path -LiteralPath $Path) {
+                                    attrib -h -s -r "$Path" /s /d 2>$null
+                                }
+                            }
+                            catch {}
+                        }
+
+                        function Get-FolderItemCountSafe {
+                            param([string]$Path)
+                            try {
+                                if (!(Test-Path -LiteralPath $Path -PathType Container)) { return 0 }
+                                return @(Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue).Count
+                            }
+                            catch {
+                                return -1
+                            }
+                        }
+
+                        function Remove-FolderProgressAware {
+                            param(
+                                [string]$Path,
+                                [string]$Name,
+                                [int]$MaxWaitMinutes = 10,
+                                [int]$PollSeconds = 15,
+                                [int]$NoProgressLimit = 8
+                            )
+
+                            if (!(Test-Path -LiteralPath $Path -PathType Container)) {
+                                Write-Host "$Name already absent"
+                                return $true
+                            }
+
+                            $deadline = (Get-Date).AddMinutes($MaxWaitMinutes)
+                            $lastCount = Get-FolderItemCountSafe -Path $Path
+                            $noProgressCounter = 0
+                            $attempt = 1
+
+                            while ((Get-Date) -lt $deadline) {
+                                Write-Host "Deleting $Name at $Path. Attempt $attempt. CurrentItemCount=$lastCount"
+                                Clear-AttributesSafe -Path $Path
+
+                                try {
+                                    Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
+                                }
+                                catch {
+                                    Write-Host "Remove-Item returned error for $Name : $($_.Exception.Message)"
+                                }
+
+                                Start-Sleep -Seconds $PollSeconds
+
+                                if (!(Test-Path -LiteralPath $Path -PathType Container)) {
+                                    Write-Host "$Name deleted"
+                                    return $true
+                                }
+
+                                $currentCount = Get-FolderItemCountSafe -Path $Path
+                                Write-Host "$Name still present. PreviousItemCount=$lastCount CurrentItemCount=$currentCount"
+
+                                if ($currentCount -ge 0 -and $lastCount -ge 0 -and $currentCount -lt $lastCount) {
+                                    Write-Host "$Name deletion is still making progress. Continuing to wait."
+                                    $noProgressCounter = 0
+                                }
+                                else {
+                                    $noProgressCounter++
+                                    Write-Host "$Name delete has no measurable progress. NoProgressCounter=$noProgressCounter of $NoProgressLimit"
+                                }
+
+                                if ($noProgressCounter -ge $NoProgressLimit) {
+                                    Write-Host "$Name delete stopped making progress before max timeout. Treating as lock/timeout."
+                                    return $false
+                                }
+
+                                $lastCount = $currentCount
+                                $attempt++
+                            }
+
+                            if (!(Test-Path -LiteralPath $Path -PathType Container)) {
+                                Write-Host "$Name deleted at final check"
+                                return $true
+                            }
+
+                            Write-Host "$Name still present after $MaxWaitMinutes minutes. Treating as FolderDeleteTimeoutOrLock."
+                            return $false
+                        }
+
+                        function Try-RenameFolder {
+                            param(
+                                [string]$SourcePath,
+                                [string]$NewName,
+                                [string]$Label
+                            )
+
+                            try {
+                                if (!(Test-Path -LiteralPath $SourcePath -PathType Container)) {
+                                    Write-Host "$Label source folder not found at $SourcePath"
+                                    return $false
+                                }
+
+                                Clear-AttributesSafe -Path $SourcePath
+                                Rename-Item -LiteralPath $SourcePath -NewName $NewName -ErrorAction Stop
+                                Write-Host "$Label rename succeeded: $SourcePath -> $NewName"
+                                return $true
+                            }
+                            catch {
+                                Write-Host "$Label rename failed: $($_.Exception.Message)"
+                                return $false
+                            }
+                        }
+
+                        function EnsureStopped {
+                            param(
+                                [string]$ServiceName,
+                                [int]$TimeoutSeconds = 60
+                            )
+
+                            try {
+                                $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+                                if (-not $svc) {
+                                    Write-Host "$ServiceName service not found. Continuing."
+                                    return $true
+                                }
+
+                                if ($svc.Status -eq "Stopped") {
+                                    Write-Host "$ServiceName already stopped"
+                                    return $true
+                                }
+
+                                Write-Host "Stopping service: $ServiceName"
+                                Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
+
+                                $elapsed = 0
+                                while ($elapsed -lt $TimeoutSeconds) {
+                                    $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+                                    if (-not $svc -or $svc.Status -eq "Stopped") {
+                                        Write-Host "$ServiceName stopped"
+                                        return $true
+                                    }
+
+                                    Start-Sleep -Seconds 3
+                                    $elapsed += 3
+                                }
+
+                                Write-Host "$ServiceName stuck. Attempting to kill service process."
+                                $svcObj = Get-WmiObject Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
+                                if ($svcObj -and $svcObj.ProcessId -ne 0) {
+                                    Stop-Process -Id $svcObj.ProcessId -Force -ErrorAction SilentlyContinue
+                                }
+
+                                Start-Sleep -Seconds 5
+                                $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+                                if ($svc -and $svc.Status -ne "Stopped") {
+                                    Write-Host "$ServiceName could not be stopped within timeout"
+                                    return $false
+                                }
+
+                                Write-Host "$ServiceName stopped"
+                                return $true
+                            }
+                            catch {
+                                Write-Host "EnsureStopped failed for $ServiceName : $($_.Exception.Message)"
+                                return $false
+                            }
+                        }
+
+                        function Start-ServiceAndVerify {
+                            param(
+                                [string]$ServiceName,
+                                [int]$TimeoutSeconds = 120
+                            )
+
+                            try {
+                                $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+                                if (-not $svc) {
+                                    Write-Host "$ServiceName service not found"
+                                    return $false
+                                }
+
+                                if ($svc.Status -ne "Running") {
+                                    Start-Service -Name $ServiceName -ErrorAction SilentlyContinue
+                                }
+
+                                $elapsed = 0
+                                while ($elapsed -lt $TimeoutSeconds) {
+                                    $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+                                    if ($svc -and $svc.Status -eq "Running") {
+                                        Write-Host "$ServiceName is Running"
+                                        return $true
+                                    }
+
+                                    Start-Sleep -Seconds 5
+                                    $elapsed += 5
+                                }
+
+                                Write-Host "$ServiceName did not return to Running within timeout"
+                                return $false
+                            }
+                            catch {
+                                Write-Host "Start-ServiceAndVerify failed for $ServiceName : $($_.Exception.Message)"
+                                return $false
+                            }
+                        }
+
+                        $stateRoot = "C:\ProgramData\WUAutoFix"
+                        $statePath = Join-Path $stateRoot "WUReset_State.json"
+
+                        if (!(Test-Path -LiteralPath $stateRoot -PathType Container)) {
+                            New-Item -Path $stateRoot -ItemType Directory -Force | Out-Null
+                        }
+
+                        function New-WUResetState {
+                            return [ordered]@{
+                                InProgress                  = $true
+                                StartedAt                   = (Get-Date).ToString("s")
+                                LastUpdated                 = (Get-Date).ToString("s")
+                                ServicesStopped             = $false
+                                SoftwareDistributionHandled = $false
+                                SoftwareDistributionTarget  = ""
+                                GroupPolicyHandled          = $false
+                                Catroot2Handled             = $false
+                                ServicesStarted             = $false
+                                Completed                   = $false
+                                BlockedByFolderLock         = $false
+                                BlockedFolder               = ""
+                            }
+                        }
+
+                        function Load-State {
+                            if (Test-Path -LiteralPath $statePath -PathType Leaf) {
+                                try {
+                                    $loaded = Get-Content -LiteralPath $statePath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                                    if ($loaded.Completed -eq $true) {
+                                        Write-Host "Previous WUReset state shows completed. Starting new state for this run."
+                                        return [PSCustomObject](New-WUResetState)
+                                    }
+                                    return $loaded
+                                }
+                                catch {
+                                    Write-Host "Existing WUReset state unreadable. Creating fresh state. Error: $($_.Exception.Message)"
+                                    return [PSCustomObject](New-WUResetState)
+                                }
+                            }
+                            else {
+                                return [PSCustomObject](New-WUResetState)
+                            }
+                        }
+
+                        function Save-State {
+                            param([object]$State)
+                            $State.LastUpdated = (Get-Date).ToString("s")
+                            $State | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $statePath -Encoding UTF8 -Force
+                        }
+
+                        function Handle-SoftwareDistribution {
+                            param([object]$State)
+
+                            $sdPath = "$env:windir\SoftwareDistribution"
+                            $sdOldPath = "$env:windir\SoftwareDistribution.old"
+                            $sdBakPath = "$env:windir\SoftwareDistribution.bak"
+
+                            # Reconcile first so retry never deletes the backup created by a previous partial success.
+                            if (!(Test-Path -LiteralPath $sdPath -PathType Container)) {
+                                if (Test-Path -LiteralPath $sdOldPath -PathType Container) {
+                                    Write-Host "Checkpoint reconcile: SoftwareDistribution already moved to SoftwareDistribution.old. Skipping SD step."
+                                    $State.SoftwareDistributionHandled = $true
+                                    $State.SoftwareDistributionTarget = "SoftwareDistribution.old"
+                                    Save-State -State $State
+                                    return $true
+                                }
+                                if (Test-Path -LiteralPath $sdBakPath -PathType Container) {
+                                    Write-Host "Checkpoint reconcile: SoftwareDistribution already moved to SoftwareDistribution.bak. Skipping SD step."
+                                    $State.SoftwareDistributionHandled = $true
+                                    $State.SoftwareDistributionTarget = "SoftwareDistribution.bak"
+                                    Save-State -State $State
+                                    return $true
+                                }
+
+                                Write-Host "SoftwareDistribution current folder absent. Treating SD step as handled."
+                                $State.SoftwareDistributionHandled = $true
+                                $State.SoftwareDistributionTarget = "Absent"
+                                Save-State -State $State
+                                return $true
+                            }
+
+                            Write-Host "Attempt 1: Rename SoftwareDistribution -> SoftwareDistribution.old"
+                            if (Try-RenameFolder -SourcePath $sdPath -NewName "SoftwareDistribution.old" -Label "PrimaryOldRename") {
+                                $State.SoftwareDistributionHandled = $true
+                                $State.SoftwareDistributionTarget = "SoftwareDistribution.old"
+                                Save-State -State $State
+                                return $true
+                            }
+
+                            Write-Host "Attempt 2: Delete existing SoftwareDistribution.old using progress-aware delete, then retry .old rename"
+                            $oldDeleteOkay = $true
+                            if (Test-Path -LiteralPath $sdOldPath -PathType Container) {
+                                $oldDeleteOkay = Remove-FolderProgressAware -Path $sdOldPath -Name "SoftwareDistribution.old" -MaxWaitMinutes 10 -PollSeconds 15 -NoProgressLimit 8
+                            }
+
+                            if ($oldDeleteOkay) {
+                                if (Try-RenameFolder -SourcePath $sdPath -NewName "SoftwareDistribution.old" -Label "RetryOldRenameAfterOldDelete") {
+                                    $State.SoftwareDistributionHandled = $true
+                                    $State.SoftwareDistributionTarget = "SoftwareDistribution.old"
+                                    Save-State -State $State
+                                    return $true
+                                }
+                            }
+
+                            Write-Host "Attempt 3: Fallback to SoftwareDistribution.bak"
+                            if (!(Test-Path -LiteralPath $sdBakPath -PathType Container)) {
+                                if (Try-RenameFolder -SourcePath $sdPath -NewName "SoftwareDistribution.bak" -Label "FallbackBakRename") {
+                                    $State.SoftwareDistributionHandled = $true
+                                    $State.SoftwareDistributionTarget = "SoftwareDistribution.bak"
+                                    Save-State -State $State
+                                    return $true
+                                }
+                            }
+                            else {
+                                Write-Host "SoftwareDistribution.bak already exists and current SoftwareDistribution still exists. Deleting .bak with progress-aware monitor, then retrying .bak rename."
+                                $bakDeleteOkay = Remove-FolderProgressAware -Path $sdBakPath -Name "SoftwareDistribution.bak" -MaxWaitMinutes 10 -PollSeconds 15 -NoProgressLimit 8
+                                if ($bakDeleteOkay) {
+                                    if (Try-RenameFolder -SourcePath $sdPath -NewName "SoftwareDistribution.bak" -Label "RetryBakRenameAfterBakDelete") {
+                                        $State.SoftwareDistributionHandled = $true
+                                        $State.SoftwareDistributionTarget = "SoftwareDistribution.bak"
+                                        Save-State -State $State
+                                        return $true
+                                    }
+                                }
+                            }
+
+                            $State.BlockedByFolderLock = $true
+                            $State.BlockedFolder = "SoftwareDistribution"
+                            Save-State -State $State
+                            return $false
+                        }
+
+                        function Handle-GroupPolicy {
+                            param([object]$State)
+
+                            $gpPath = "$env:windir\System32\GroupPolicy"
+
+                            if (!(Test-Path -LiteralPath $gpPath -PathType Container)) {
+                                Write-Host "Checkpoint reconcile: GroupPolicy already absent. Skipping GP delete."
+                                $State.GroupPolicyHandled = $true
+                                Save-State -State $State
+                                return $true
+                            }
+
+                            if (Remove-FolderProgressAware -Path $gpPath -Name "GroupPolicy" -MaxWaitMinutes 5 -PollSeconds 10 -NoProgressLimit 6) {
+                                $State.GroupPolicyHandled = $true
+                                Save-State -State $State
+                                return $true
+                            }
+
+                            return $false
+                        }
+
+                        function Handle-Catroot2 {
+                            param([object]$State)
+
+                            $catPath = "$env:windir\System32\catroot2"
+                            $catOldPath = "$env:windir\System32\catroot2.old"
+                            $catBakPath = "$env:windir\System32\catroot2.bak"
+
+                            if (!(Test-Path -LiteralPath $catPath -PathType Container)) {
+                                Write-Host "Checkpoint reconcile: catroot2 already absent. Skipping catroot2 step."
+                                $State.Catroot2Handled = $true
+                                Save-State -State $State
+                                return $true
+                            }
+
+                            Write-Host "Deleting catroot2 using progress-aware delete"
+                            if (Remove-FolderProgressAware -Path $catPath -Name "catroot2" -MaxWaitMinutes 10 -PollSeconds 15 -NoProgressLimit 8) {
+                                $State.Catroot2Handled = $true
+                                Save-State -State $State
+                                return $true
+                            }
+
+                            Write-Host "catroot2 delete timed out or locked. Trying rename fallback to catroot2.old"
+                            if (Try-RenameFolder -SourcePath $catPath -NewName "catroot2.old" -Label "CatrootOldRename") {
+                                $State.Catroot2Handled = $true
+                                Save-State -State $State
+                                return $true
+                            }
+
+                            if (Test-Path -LiteralPath $catOldPath -PathType Container) {
+                                Write-Host "catroot2.old exists. Deleting old backup using progress-aware delete, then retrying rename."
+                                if (Remove-FolderProgressAware -Path $catOldPath -Name "catroot2.old" -MaxWaitMinutes 10 -PollSeconds 15 -NoProgressLimit 8) {
+                                    if (Try-RenameFolder -SourcePath $catPath -NewName "catroot2.old" -Label "CatrootOldRenameAfterOldDelete") {
+                                        $State.Catroot2Handled = $true
+                                        Save-State -State $State
+                                        return $true
+                                    }
+                                }
+                            }
+
+                            Write-Host "Trying catroot2.bak fallback"
+                            if (!(Test-Path -LiteralPath $catBakPath -PathType Container)) {
+                                if (Try-RenameFolder -SourcePath $catPath -NewName "catroot2.bak" -Label "CatrootBakRename") {
+                                    $State.Catroot2Handled = $true
+                                    Save-State -State $State
+                                    return $true
+                                }
+                            }
+                            else {
+                                if (Remove-FolderProgressAware -Path $catBakPath -Name "catroot2.bak" -MaxWaitMinutes 10 -PollSeconds 15 -NoProgressLimit 8) {
+                                    if (Try-RenameFolder -SourcePath $catPath -NewName "catroot2.bak" -Label "CatrootBakRenameAfterBakDelete") {
+                                        $State.Catroot2Handled = $true
+                                        Save-State -State $State
+                                        return $true
+                                    }
+                                }
+                            }
+
+                            $State.BlockedByFolderLock = $true
+                            $State.BlockedFolder = "catroot2"
+                            Save-State -State $State
+                            return $false
+                        }
+
+                        $stopServices = @("ccmexec", "wuauserv", "bits", "cryptsvc")
+                        $startServices = @("cryptsvc", "bits", "wuauserv", "ccmexec")
+                        $state = Load-State
+
+                        try {
+                            Write-Host "WUReset checkpoint loaded. SDHandled=$($state.SoftwareDistributionHandled), GPHandled=$($state.GroupPolicyHandled), CatrootHandled=$($state.Catroot2Handled), Completed=$($state.Completed)"
+
+                            foreach ($svc in $stopServices) {
+                                [void](EnsureStopped -ServiceName $svc)
+                            }
+                            $state.ServicesStopped = $true
+                            Save-State -State $state
+
+                            if (-not (Handle-SoftwareDistribution -State $state)) {
+                                return New-Result -Status "Blocked" -FailureCategory "WUResetBlockedByFolderLock" -Message "FolderDeleteTimeoutOrLock: SoftwareDistribution could not be renamed/deleted after progress-aware timeout." -NextRemediation "Reboot required, then retry WUReset after reboot" -PostRebootRetryRequired $true
+                            }
+                            $state = Load-State
+
+                            if (-not (Handle-GroupPolicy -State $state)) {
+                                Write-Host "GroupPolicy delete did not complete. Continuing because SoftwareDistribution/catroot2 are primary WUReset blockers."
+                            }
+                            $state = Load-State
+
+                            if (-not (Handle-Catroot2 -State $state)) {
+                                return New-Result -Status "Blocked" -FailureCategory "WUResetBlockedByFolderLock" -Message "FolderDeleteTimeoutOrLock: catroot2 could not be deleted or renamed after progress-aware timeout." -NextRemediation "Reboot required, then retry WUReset after reboot" -PostRebootRetryRequired $true
+                            }
+                            $state = Load-State
+
+                            $state.Completed = $true
+                            $state.InProgress = $false
+                            Save-State -State $state
+
+                            return New-Result -Status "Success" -Message "WURESET completed successfully. Checkpoint state marked completed."
+                        }
+                        finally {
+                            foreach ($svc in $startServices) {
+                                try {
+                                    Start-Service -Name $svc -ErrorAction SilentlyContinue
+                                    Write-Host "Started service: $svc"
+                                }
+                                catch {
+                                    Write-Host "Could not start service $svc : $($_.Exception.Message)"
+                                }
+                            }
+
+                            try {
+                                $state = Load-State
+                                $state.ServicesStarted = $true
+                                Save-State -State $state
+                            }
+                            catch {}
+                        }
+                    }
+
+                    if ($wuResetResult.Status -eq "Success") {
+                        Add-Decision ([ref]$decision) "WUReset"
+                        $wuResetPerformed = $true
+                        $resetSuccess = $true
+                        Log "[$device] WUReset completed successfully" "Green"
+                    }
+                    elseif ($wuResetResult.Status -eq "Blocked") {
+                        Add-Decision ([ref]$decision) "WUResetBlockedByFolderLock"
+                        Add-Decision ([ref]$decision) "FolderDeleteTimeoutOrLock"
+                        Add-Decision ([ref]$decision) "PostRebootRetryRequired"
+                        $failureCategory = "WUResetBlockedByFolderLock"
+                        $postRebootRetryRequired = $true
+                        $nextRemediation = "Reboot required, then retry WUReset after reboot"
+                        $outcome = "Failed"
+                        $resetSuccess = $false
+                        $intermediaryErrorDetected = $true
+                        $errorMessage += "$($wuResetResult.Message); "
+                        Log "[$device] WUReset blocked by folder lock/slow delete. $($wuResetResult.Message)" "Red"
+
+                        try {
+                            Schedule-RemoteReboot8PM -Session $session -TargetDevice $device -Reason "WUResetBlockedByFolderLock / PostRebootRetryRequired"
+                            Add-Decision ([ref]$decision) "RebootScheduled"
+                        }
+                        catch {
+                            Add-Decision ([ref]$decision) "RebootScheduleFailed"
+                            $errorMessage += "Reboot scheduling failed after folder lock: $($_.Exception.Message); "
+                            Log "[$device] Reboot scheduling failed after folder lock: $($_.Exception.Message)" "Red"
+                        }
+                    }
+                    else {
+                        Add-Decision ([ref]$decision) "WUResetFailed"
+                        $resetSuccess = $false
+                        $outcome = "Failed"
+                        $intermediaryErrorDetected = $true
+                        $errorMessage += "WUReset failed with unknown result: $($wuResetResult.Message); "
+                    }
+
+                    # CCMExec recovery check only when WUReset actually succeeded.
+                    if ($resetSuccess) {
+                        try {
+                            Log "[$device] Waiting for ccmexec to become Running after WUReset..." "Yellow"
+                            $ccmRecovery = Invoke-RemoteWithRetry -Session $session -NoRetry -ScriptBlock {
+                                function Start-ServiceAndVerifyLocal {
+                                    param([string]$ServiceName, [int]$TimeoutSeconds = 120)
+
+                                    try {
+                                        $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+                                        if (-not $svc) { return $false }
+
+                                        if ($svc.Status -ne "Running") {
+                                            Start-Service -Name $ServiceName -ErrorAction SilentlyContinue
+                                        }
+
+                                        $elapsed = 0
+                                        while ($elapsed -lt $TimeoutSeconds) {
+                                            $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+                                            if ($svc -and $svc.Status -eq "Running") { return $true }
+                                            Start-Sleep -Seconds 5
+                                            $elapsed += 5
+                                        }
+
+                                        return $false
+                                    }
+                                    catch {
+                                        return $false
+                                    }
+                                }
+
+                                return Start-ServiceAndVerifyLocal -ServiceName "ccmexec" -TimeoutSeconds 120
+                            }
+
+                            if ($ccmRecovery -eq $true) {
+                                Log "[$device] ccmexec is healthy after WUReset." "Green"
+                            }
+                            else {
+                                Add-Decision ([ref]$decision) "CCMExecRecoveryFailed"
+                                Add-Decision ([ref]$decision) "SCCMClientUnhealthy"
+                                $failureCategory = "CCMExecRecoveryFailed"
+                                $nextRemediation = "SCCM client health repair required. ccmexec did not return to Running."
+                                $sccmClientUnhealthy = $true
+                                $skipSCCMCycles = $true
+                                $skipSCCMInstall = $true
+                                $outcome = "Failed"
+                                $resetSuccess = $false
+                                $intermediaryErrorDetected = $true
+                                $errorMessage += "ccmexec did not return to Running state within timeout after start attempt; "
+                                Log "[$device] CCMExecRecoveryFailed. SCCM install and cycles will be skipped." "Red"
+                            }
+                        }
+                        catch {
+                            Add-Decision ([ref]$decision) "CCMExecRecoveryFailed"
+                            Add-Decision ([ref]$decision) "SCCMClientUnhealthy"
+                            $failureCategory = "CCMExecRecoveryFailed"
+                            $nextRemediation = "SCCM client health repair required. ccmexec recovery validation failed."
+                            $sccmClientUnhealthy = $true
+                            $skipSCCMCycles = $true
+                            $skipSCCMInstall = $true
+                            $outcome = "Failed"
+                            $resetSuccess = $false
+                            $intermediaryErrorDetected = $true
+                            $errorMessage += "ccmexec wait failed after WUReset: $($_.Exception.Message); "
+                            Log "[$device] ccmexec wait failed after WUReset: $($_.Exception.Message)" "Red"
+                        }
+                    }
+
+                    if ($resetSuccess -and -not $skipSCCMCycles) {
+                        Log "[$device] Waiting 60 seconds after WUReset before SCCM cycles..." "Yellow"
+                        Start-Sleep -Seconds 60
+
+                        try {
+                            Invoke-SCCMCycles -Session $session -TargetDevice $device -Reason "WUReset"
+                        }
+                        catch {
+                            if (Is-SCCMWMIHealthError -Message $_.Exception.Message) {
+                                Add-Decision ([ref]$decision) "SCCMClientWMIHealthIssue"
+                                $failureCategory = "SCCMClientWMIHealthIssue"
+                                $nextRemediation = "WMI Reset Required"
+                                $sccmClientUnhealthy = $true
+                                $skipSCCMCycles = $true
+                                $skipSCCMInstall = $true
+                                $outcome = "Failed"
+                                $intermediaryErrorDetected = $true
+                                $errorMessage += "SCCM WMI health issue after WUReset: $($_.Exception.Message); "
+                                Log "[$device] SCCMClientWMIHealthIssue detected. Skipping SCCM cycles and SCCM install." "Red"
+                            }
+                            else {
+                                throw
+                            }
+                        }
+                    }
+                }
+                catch {
+                    $msg = $_.Exception.Message
+                    $connClass = Classify-ConnectionError -Message $msg
+
+                    if ($connClass -in @("ConnectionFailure", "DNSFailure", "SessionLost")) {
+                        Add-Decision ([ref]$decision) $connClass
+                        $failureCategory = $connClass
+                        $outcome = "Failed"
+                        $errorMessage += "$connClass during WUReset: $msg; "
+                        Log "[$device] $connClass during WUReset. Not classifying as WUReset failure. Error: $msg" "Red"
+                    }
+                    elseif (Is-SCCMWMIHealthError -Message $msg) {
+                        Add-Decision ([ref]$decision) "SCCMClientWMIHealthIssue"
+                        $failureCategory = "SCCMClientWMIHealthIssue"
+                        $nextRemediation = "WMI Reset Required"
+                        $sccmClientUnhealthy = $true
+                        $skipSCCMCycles = $true
+                        $skipSCCMInstall = $true
+                        $outcome = "Failed"
+                        $intermediaryErrorDetected = $true
+                        $errorMessage += "SCCM client WMI health issue: $msg; "
+                        Log "[$device] SCCMClientWMIHealthIssue detected. Skipping SCCM cycles and SCCM install." "Red"
+                    }
+                    else {
+                        Add-Decision ([ref]$decision) "WUResetFailed"
+                        $resetSuccess = $false
+                        $outcome = "Failed"
+                        $intermediaryErrorDetected = $true
+                        $errorMessage += "WUReset failed: $msg; "
+                        Log "[$device] WUReset failed: $msg" "Red"
+                    }
+                }
+            }
+            else {
+                if ($bitsRemediationRequired) {
+                    Log "[$device] WUReset block skipped because BITS remediation took over the WUReset slot." "Green"
+                }
+                else {
+                    Log "[$device] WUReset not required. Folder ages are within threshold." "Green"
+                }
+            }
+
+            # ============================================================
+            # STEP 2: DISM + SFC WHEN WURESET/BITS REMEDIATION NOT NEEDED
+            # ============================================================
+
+            if (-not $wuResetNeeded -and -not $bitsRemediationApplied -and -not $bitsRemediationRequired -and $sdNewerThan3Days -and -not $data.RebootPending) {
+                $skipDISMSFC = $false
+                $dismMarkerDISMStatus = "NotRun"
+                $dismMarkerSFCStatus = "NotRun"
+                $dismMarkerOverallStatus = "Started"
+                $dismMarkerLastError = ""
+                $dismMarkerLastErrorCode = ""
+
+                try {
+                    Log "[$device] Checking DISM/SFC marker before running health repair..." "Yellow"
+                    $dismSfcMarker = Invoke-RemoteWithRetry -Session $session -NoRetry -ArgumentList @($dismSfcMarkerLookBackDays) -ScriptBlock {
+                        param([int]$LookBackDays)
+
+                        $MarkerFolder = "C:\ProgramData\WURepair\DISMSFC"
+                        $MarkerFile = Join-Path $MarkerFolder ".DISMSFC.marker.json"
+                        $result = [PSCustomObject]@{
+                            MarkerFound       = $false
+                            MarkerPath        = $MarkerFile
+                            LastRunTime       = $null
+                            RunWithinLookback = $false
+                            OverallStatus     = "NotFound"
+                            DISMStatus        = ""
+                            SFCStatus         = ""
+                            LastErrorCode     = ""
+                            LastError         = ""
+                        }
+
+                        if (Test-Path -LiteralPath $MarkerFile -PathType Leaf) {
+                            try {
+                                $marker = Get-Content -LiteralPath $MarkerFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                                $result.MarkerFound = $true
+                                $result.LastRunTime = [datetime]$marker.LastRunTime
+                                $result.OverallStatus = "$($marker.OverallStatus)"
+                                $result.DISMStatus = "$($marker.DISMStatus)"
+                                $result.SFCStatus = "$($marker.SFCStatus)"
+                                $result.LastErrorCode = "$($marker.LastErrorCode)"
+                                $result.LastError = "$($marker.LastError)"
+                                if ($result.LastRunTime -ge (Get-Date).AddDays(-$LookBackDays)) {
+                                    $result.RunWithinLookback = $true
+                                }
+                            }
+                            catch {
+                                $result.MarkerFound = $true
+                                $result.LastError = "Failed to read DISM/SFC marker: $($_.Exception.Message)"
+                            }
+                        }
+
+                        return $result
+                    }
+
+                    if ($dismSfcMarker.MarkerFound -and $dismSfcMarker.RunWithinLookback -and $dismSfcMarker.OverallStatus -eq "Completed") {
+                        $skipDISMSFC = $true
+                        Add-Decision ([ref]$decision) "Successful DISM Performed Recently"
+                        $nextRemediation = "Manually Check Windows Update"
+                        Log "[$device] DISM/SFC skipped. Successful DISM/SFC marker found within last $dismSfcMarkerLookBackDays days. LastRun=$($dismSfcMarker.LastRunTime)" "Green"
+                    }
+                    elseif ($dismSfcMarker.MarkerFound -and $dismSfcMarker.RunWithinLookback -and ($dismSfcMarker.LastErrorCode -match "0x800f0915|0x800f081f|-2146498283|-2146498529" -or $dismSfcMarker.LastError -match "0x800f0915|0x800f081f|repair content could not be found|source files could not be found")) {
+                        $skipDISMSFC = $true
+                        $errorCodeForDecision = $dismSfcMarker.LastErrorCode
+                        if (-not $errorCodeForDecision) {
+                            if ($dismSfcMarker.LastError -match "0x800f0915") { $errorCodeForDecision = "0x800f0915" }
+                            elseif ($dismSfcMarker.LastError -match "0x800f081f") { $errorCodeForDecision = "0x800f081f" }
+                            elseif ($dismSfcMarker.LastError -match "-2146498283") { $errorCodeForDecision = "-2146498283" }
+                            elseif ($dismSfcMarker.LastError -match "-2146498529") { $errorCodeForDecision = "-2146498529" }
+                            else { $errorCodeForDecision = "Known DISM Source Error" }
+                        }
+                        Add-Decision ([ref]$decision) "Error detected last time $errorCodeForDecision"
+                        $nextRemediation = "ISO Candidate"
+                        $errorMessage += "DISM/SFC skipped because same DISM source/content error was detected last time within $dismSfcMarkerLookBackDays days. ErrorCode=$errorCodeForDecision; LastError=$($dismSfcMarker.LastError); "
+                        Log "[$device] DISM/SFC skipped due to recent known DISM source/content failure. ErrorCode=$errorCodeForDecision" "Yellow"
+                    }
+                    elseif ($dismSfcMarker.MarkerFound -and $dismSfcMarker.RunWithinLookback -and $dismSfcMarker.OverallStatus -eq "Failed") {
+                        $skipDISMSFC = $true
+                        Add-Decision ([ref]$decision) "DISMSFCSkippedRecentFailure"
+                        $nextRemediation = "Manual Review Required"
+                        $errorMessage += "DISM/SFC skipped because a recent non-source DISM/SFC failure marker exists. LastError=$($dismSfcMarker.LastError); "
+                        Log "[$device] DISM/SFC skipped due to recent non-source failure marker." "Yellow"
+                    }
+                    elseif ($dismSfcMarker.MarkerFound -and -not $dismSfcMarker.RunWithinLookback) {
+                        Add-Decision ([ref]$decision) "DISMSFCRetryAfterLookbackExpired"
+                        Log "[$device] DISM/SFC marker exists but is older than $dismSfcMarkerLookBackDays days. Running DISM/SFC again." "Yellow"
+                    }
+                    else {
+                        Add-Decision ([ref]$decision) "DISMSFCFirstRun"
+                    }
+                }
+                catch {
+                    Add-Decision ([ref]$decision) "DISMSFCMarkerCheckFailed"
+                    $errorMessage += "DISM/SFC marker check failed: $($_.Exception.Message); "
+                    Log "[$device] DISM/SFC marker check failed. Proceeding with DISM/SFC. Error: $($_.Exception.Message)" "Yellow"
+                }
+
+                if (-not $skipDISMSFC) {
+                    Log "[$device] SoftwareDistribution newer than 3 days. Running DISM health checks." "Yellow"
+
+                    try {
+                        Invoke-RemoteWithRetry -Session $session -NoRetry -ScriptBlock {
+                        function Run-CommandWaitWithTimeout {
+                            param(
+                                [string]$FilePath,
+                                [string[]]$ArgumentArray,
+                                [string]$Name,
+                                [int]$TimeoutMinutes,
+                                [int[]]$SuccessExitCodes = @(0, 3010),
+                                [string[]]$SuccessTextPatterns = @()
+                            )
+
+                            try {
+                                Write-Host "Starting: $Name"
+                                Write-Host "$FilePath $($ArgumentArray -join ' ')"
+
+                                $job = Start-Job -ScriptBlock {
+                                    param([string]$InnerFilePath, [string[]]$InnerArgumentArray)
+                                    $outputLines = @()
+                                    try {
+                                        $outputLines = & $InnerFilePath @InnerArgumentArray 2>&1 | ForEach-Object { $_.ToString() }
+                                        $exit = $LASTEXITCODE
+                                        return [PSCustomObject]@{ ExitCode = $exit; Output = ($outputLines -join "`n"); Error = "" }
+                                    }
+                                    catch {
+                                        return [PSCustomObject]@{ ExitCode = $null; Output = ($outputLines -join "`n"); Error = $_.Exception.Message }
+                                    }
+                                } -ArgumentList $FilePath, $ArgumentArray
+
+                                $completed = Wait-Job -Job $job -Timeout ($TimeoutMinutes * 60)
+                                if (-not $completed) {
+                                    try { Stop-Job -Job $job -ErrorAction SilentlyContinue; Remove-Job -Job $job -Force -ErrorAction SilentlyContinue } catch {}
+                                    throw "$Name timed out after $TimeoutMinutes minutes"
+                                }
+
+                                $jobResult = Receive-Job -Job $job -ErrorAction SilentlyContinue
+                                Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+
+                                $exitCode = $jobResult.ExitCode
+                                $stdout = $jobResult.Output
+                                $stderr = $jobResult.Error
+                                if ($stdout) { $stdout = $stdout -replace "`0", "" }
+                                if ($stderr) { $stderr = $stderr -replace "`0", "" }
+
+                                Write-Host "$Name completed with exit code: $exitCode"
+                                if ($stdout) { Write-Host "----- $Name OUTPUT START -----"; Write-Host $stdout; Write-Host "----- $Name OUTPUT END -----" }
+                                if ($stderr) { Write-Host "----- $Name ERROR START -----"; Write-Host $stderr; Write-Host "----- $Name ERROR END -----" }
+
+                                if ($null -ne $exitCode -and ($SuccessExitCodes -contains $exitCode)) {
+                                    return [PSCustomObject]@{ Name = $Name; ExitCode = $exitCode; StdOut = $stdout; StdErr = $stderr; Status = "Success" }
+                                }
+
+                                foreach ($pattern in $SuccessTextPatterns) {
+                                    if ($stdout -and ($stdout -match [regex]::Escape($pattern))) {
+                                        Write-Host "$Name treated as Success based on output text match: $pattern"
+                                        return [PSCustomObject]@{ Name = $Name; ExitCode = $exitCode; StdOut = $stdout; StdErr = $stderr; Status = "SuccessByOutput" }
+                                    }
+                                }
+
+                                throw "$Name failed with exit code $exitCode. Output: $stdout Error: $stderr"
+                            }
+                            catch {
+                                throw "$Name failed: $($_.Exception.Message)"
+                            }
+                        }
+
+                        function Restart-WindowsModuleInstallerForDISM {
+                            try {
+                                Write-Host "DISM 0x800f081f/source-files error detected. Restarting Windows Module Installer service (TrustedInstaller)."
+
+                                $svc = Get-Service -Name TrustedInstaller -ErrorAction SilentlyContinue
+                                if (-not $svc) {
+                                    Write-Host "TrustedInstaller service was not found. Continuing with DISM retry anyway."
+                                    return
+                                }
+
+                                if ($svc.Status -eq "Running") {
+                                    Stop-Service -Name TrustedInstaller -Force -ErrorAction SilentlyContinue
+                                    Start-Sleep -Seconds 10
+                                }
+
+                                Start-Service -Name TrustedInstaller -ErrorAction SilentlyContinue
+
+                                $timeout = 120
+                                $elapsed = 0
+                                while ($elapsed -lt $timeout) {
+                                    $svc = Get-Service -Name TrustedInstaller -ErrorAction SilentlyContinue
+                                    if ($svc -and $svc.Status -eq "Running") {
+                                        Write-Host "TrustedInstaller is Running after restart/start attempt."
+                                        return
+                                    }
+
+                                    Start-Sleep -Seconds 5
+                                    $elapsed += 5
+                                }
+
+                                Write-Host "TrustedInstaller did not report Running within timeout. DISM retry will still be attempted."
+                            }
+                            catch {
+                                Write-Host "TrustedInstaller restart/start attempt failed: $($_.Exception.Message). DISM retry will still be attempted."
+                            }
+                        }
+
+                        function Invoke-DISMRestoreHealthWithTrustedInstallerRetry {
+                            try {
+                                return Run-CommandWaitWithTimeout -FilePath "dism.exe" -ArgumentArray @("/Online", "/Cleanup-Image", "/RestoreHealth") -Name "DISM RestoreHealth" -TimeoutMinutes 60 -SuccessExitCodes @(0, 3010) -SuccessTextPatterns @("The restore operation completed successfully.", "The operation completed successfully.")
+                            }
+                            catch {
+                                $firstError = $_.Exception.Message
+
+                                if ($firstError -match "0x800f081f|0x800f0915|-2146498529|-2146498283|source files could not be found|source files could not be downloaded|repair content could not be found") {
+                                    Write-Host "DISM RestoreHealth matched 0x800f081f/0x800f0915 source or repair-content pattern. Restarting TrustedInstaller and retrying RestoreHealth once."
+                                    Restart-WindowsModuleInstallerForDISM
+                                    Start-Sleep -Seconds 15
+
+                                    try {
+                                        return Run-CommandWaitWithTimeout -FilePath "dism.exe" -ArgumentArray @("/Online", "/Cleanup-Image", "/RestoreHealth") -Name "DISM RestoreHealth Retry After TrustedInstaller Restart" -TimeoutMinutes 60 -SuccessExitCodes @(0, 3010) -SuccessTextPatterns @("The restore operation completed successfully.", "The operation completed successfully.")
+                                    }
+                                    catch {
+                                        throw "DISM RestoreHealth failed after TrustedInstaller restart retry. FirstError: $firstError RetryError: $($_.Exception.Message)"
+                                    }
+                                }
+
+                                throw
+                            }
+                        }
+
+                        Run-CommandWaitWithTimeout -FilePath "dism.exe" -ArgumentArray @("/Online", "/Cleanup-Image", "/CheckHealth") -Name "DISM CheckHealth" -TimeoutMinutes 20 -SuccessExitCodes @(0, 3010) -SuccessTextPatterns @("No component store corruption detected.", "The component store is repairable.", "The operation completed successfully.")
+                        Run-CommandWaitWithTimeout -FilePath "dism.exe" -ArgumentArray @("/Online", "/Cleanup-Image", "/ScanHealth") -Name "DISM ScanHealth" -TimeoutMinutes 30 -SuccessExitCodes @(0, 3010) -SuccessTextPatterns @("No component store corruption detected.", "The component store is repairable.", "The operation completed successfully.")
+                        Invoke-DISMRestoreHealthWithTrustedInstallerRetry
+                    }
+
+                    Add-Decision ([ref]$decision) "DISM"
+                    $dismMarkerDISMStatus = "Completed"
+                    Log "[$device] DISM completed successfully" "Green"
+
+                    if (-not $skipSCCMCycles) {
+                        try {
+                            Start-Sleep -Seconds 60
+                            Invoke-SCCMCycles -Session $session -TargetDevice $device -Reason "DISM"
+                        }
+                        catch {
+                            if (Is-SCCMWMIHealthError -Message $_.Exception.Message) {
+                                Add-Decision ([ref]$decision) "SCCMClientWMIHealthIssue"
+                                $failureCategory = "SCCMClientWMIHealthIssue"
+                                $nextRemediation = "WMI Reset Required"
+                                $sccmClientUnhealthy = $true
+                                $skipSCCMCycles = $true
+                                $skipSCCMInstall = $true
+                                $outcome = "Failed"
+                                $errorMessage += "SCCM WMI health issue after DISM: $($_.Exception.Message); "
+                            }
+                            else { throw }
+                        }
+                    }
+                }
+                catch {
+                    $outcome = "Failed"
+                    $intermediaryErrorDetected = $true
+                    Add-Decision ([ref]$decision) "DISMFailed"
+                    $dismMarkerDISMStatus = "Failed"
+                    $dismMarkerLastError = $_.Exception.Message
+                    if ($dismMarkerLastError -match "0x800f0915|0x800f081f|-2146498283|-2146498529") { $dismMarkerLastErrorCode = $Matches[0] }
+                    $errorMessage += "DISM failed: $($_.Exception.Message); "
+                    Log "[$device] DISM failed: $($_.Exception.Message)" "Red"
+                }
+
+                try {
+                    Log "[$device] Running SFC /scannow." "Yellow"
+
+                    Invoke-RemoteWithRetry -Session $session -ScriptBlock {
+                        function Run-CommandWaitWithTimeout {
+                            param(
+                                [string]$FilePath,
+                                [string[]]$ArgumentArray,
+                                [string]$Name,
+                                [int]$TimeoutMinutes,
+                                [int[]]$SuccessExitCodes = @(0),
+                                [string[]]$SuccessTextPatterns = @()
+                            )
+
+                            try {
+                                Write-Host "Starting: $Name"
+                                Write-Host "$FilePath $($ArgumentArray -join ' ')"
+
+                                $job = Start-Job -ScriptBlock {
+                                    param([string]$InnerFilePath, [string[]]$InnerArgumentArray)
+                                    $outputLines = @()
+                                    try {
+                                        $outputLines = & $InnerFilePath @InnerArgumentArray 2>&1 | ForEach-Object { $_.ToString() }
+                                        $exit = $LASTEXITCODE
+                                        return [PSCustomObject]@{ ExitCode = $exit; Output = ($outputLines -join "`n"); Error = "" }
+                                    }
+                                    catch {
+                                        return [PSCustomObject]@{ ExitCode = $null; Output = ($outputLines -join "`n"); Error = $_.Exception.Message }
+                                    }
+                                } -ArgumentList $FilePath, $ArgumentArray
+
+                                $completed = Wait-Job -Job $job -Timeout ($TimeoutMinutes * 60)
+                                if (-not $completed) {
+                                    try { Stop-Job -Job $job -ErrorAction SilentlyContinue; Remove-Job -Job $job -Force -ErrorAction SilentlyContinue } catch {}
+                                    throw "$Name timed out after $TimeoutMinutes minutes"
+                                }
+
+                                $jobResult = Receive-Job -Job $job -ErrorAction SilentlyContinue
+                                Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+
+                                $exitCode = $jobResult.ExitCode
+                                $stdout = $jobResult.Output
+                                $stderr = $jobResult.Error
+                                if ($stdout) { $stdout = $stdout -replace "`0", "" }
+                                if ($stderr) { $stderr = $stderr -replace "`0", "" }
+
+                                Write-Host "$Name completed with exit code: $exitCode"
+                                if ($stdout) { Write-Host "----- $Name OUTPUT START -----"; Write-Host $stdout; Write-Host "----- $Name OUTPUT END -----" }
+                                if ($stderr) { Write-Host "----- $Name ERROR START -----"; Write-Host $stderr; Write-Host "----- $Name ERROR END -----" }
+
+                                if ($null -ne $exitCode -and ($SuccessExitCodes -contains $exitCode)) {
+                                    return [PSCustomObject]@{ Name = $Name; ExitCode = $exitCode; StdOut = $stdout; StdErr = $stderr; Status = "Success" }
+                                }
+
+                                foreach ($pattern in $SuccessTextPatterns) {
+                                    if ($stdout -and ($stdout -match [regex]::Escape($pattern))) {
+                                        Write-Host "$Name treated as Success based on output text match: $pattern"
+                                        return [PSCustomObject]@{ Name = $Name; ExitCode = $exitCode; StdOut = $stdout; StdErr = $stderr; Status = "SuccessByOutput" }
+                                    }
+                                }
+
+                                throw "$Name failed with exit code $exitCode. Output: $stdout Error: $stderr"
+                            }
+                            catch {
+                                throw "$Name failed: $($_.Exception.Message)"
+                            }
+                        }
+
+                        Run-CommandWaitWithTimeout -FilePath "sfc.exe" -ArgumentArray @("/scannow") -Name "SFC Scannow" -TimeoutMinutes 60 -SuccessExitCodes @(0) -SuccessTextPatterns @("Windows Resource Protection did not find any integrity violations.", "Windows Resource Protection found corrupt files and successfully repaired them.")
+                    }
+
+                    Add-Decision ([ref]$decision) "SFC"
+                    $dismMarkerSFCStatus = "Completed"
+                    Log "[$device] SFC completed successfully" "Green"
+
+                    if (-not $skipSCCMCycles) {
+                        try {
+                            Start-Sleep -Seconds 60
+                            Invoke-SCCMCycles -Session $session -TargetDevice $device -Reason "SFC"
+                        }
+                        catch {
+                            if (Is-SCCMWMIHealthError -Message $_.Exception.Message) {
+                                Add-Decision ([ref]$decision) "SCCMClientWMIHealthIssue"
+                                $failureCategory = "SCCMClientWMIHealthIssue"
+                                $nextRemediation = "WMI Reset Required"
+                                $sccmClientUnhealthy = $true
+                                $skipSCCMCycles = $true
+                                $skipSCCMInstall = $true
+                                $outcome = "Failed"
+                                $errorMessage += "SCCM WMI health issue after SFC: $($_.Exception.Message); "
+                            }
+                            else { throw }
+                        }
+                    }
+                }
+                catch {
+                    $outcome = "Failed"
+                    $intermediaryErrorDetected = $true
+                    Add-Decision ([ref]$decision) "SFCFailed"
+                    $dismMarkerSFCStatus = "Failed"
+                    if (-not $dismMarkerLastError) { $dismMarkerLastError = $_.Exception.Message }
+                    if (-not $dismMarkerLastErrorCode -and $dismMarkerLastError -match "0x800f0915|0x800f081f|-2146498283|-2146498529") { $dismMarkerLastErrorCode = $Matches[0] }
+                    $errorMessage += "SFC failed: $($_.Exception.Message); "
+                    Log "[$device] SFC failed: $($_.Exception.Message)" "Red"
+                }
+
+                try {
+                    if ($dismMarkerDISMStatus -eq "Completed" -and $dismMarkerSFCStatus -eq "Completed") {
+                        $dismMarkerOverallStatus = "Completed"
+                    }
+                    else {
+                        $dismMarkerOverallStatus = "Failed"
+                    }
+
+                    Invoke-RemoteWithRetry -Session $session -NoRetry -ArgumentList @($dismMarkerOverallStatus, $dismMarkerDISMStatus, $dismMarkerSFCStatus, $dismMarkerLastErrorCode, $dismMarkerLastError) -ScriptBlock {
+                        param(
+                            [string]$OverallStatus,
+                            [string]$DISMStatus,
+                            [string]$SFCStatus,
+                            [string]$LastErrorCode,
+                            [string]$LastError
+                        )
+
+                        $MarkerFolder = "C:\ProgramData\WURepair\DISMSFC"
+                        $MarkerFile = Join-Path $MarkerFolder ".DISMSFC.marker.json"
+
+                        if (!(Test-Path -LiteralPath $MarkerFolder -PathType Container)) {
+                            New-Item -Path $MarkerFolder -ItemType Directory -Force | Out-Null
+                        }
+
+                        $marker = [ordered]@{
+                            ComputerName    = $env:COMPUTERNAME
+                            LastRunTime     = (Get-Date).ToString("s")
+                            OverallStatus   = $OverallStatus
+                            DISMStatus      = $DISMStatus
+                            SFCStatus       = $SFCStatus
+                            LastErrorCode   = $LastErrorCode
+                            LastError       = $LastError
+                            RemediationType = "DISM/SFC Health Repair"
+                        }
+
+                        $marker | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $MarkerFile -Encoding UTF8 -Force
+                        $fileItem = Get-Item -LiteralPath $MarkerFile -Force
+                        $fileItem.Attributes = $fileItem.Attributes -bor [System.IO.FileAttributes]::Hidden
+                        $folderItem = Get-Item -LiteralPath $MarkerFolder -Force
+                        $folderItem.Attributes = $folderItem.Attributes -bor [System.IO.FileAttributes]::Hidden
+                    }
+
+                    Log "[$device] DISM/SFC marker updated. OverallStatus=$dismMarkerOverallStatus, DISM=$dismMarkerDISMStatus, SFC=$dismMarkerSFCStatus, ErrorCode=$dismMarkerLastErrorCode" "DarkGray"
+                }
+                catch {
+                    Add-Decision ([ref]$decision) "DISMSFCMarkerWriteFailed"
+                    $errorMessage += "DISM/SFC marker write failed: $($_.Exception.Message); "
+                    Log "[$device] DISM/SFC marker write failed: $($_.Exception.Message)" "Yellow"
+                }
+                }
+            }
+            elseif (-not $wuResetNeeded -and -not $bitsRemediationApplied -and -not $bitsRemediationRequired -and $sdNewerThan3Days -and $data.RebootPending) {
+                Log "[$device] Skipping DISM/SFC because pending reboot already exists." "Yellow"
+                Add-Decision ([ref]$decision) "DISMSFCSkippedDueToPendingReboot"
+            }
+
+            # ============================================================
+            # STEP 3: SCCM INSTALL IF PENDING UPDATES EXIST
+            # Skip if SCCM client/WMI unhealthy or ccmexec recovery failed.
+            # ============================================================
+
+            if ($data.MissingUpdates -gt 0 -and -not $data.RebootPending -and -not $skipSCCMInstall) {
+                if ($intermediaryErrorDetected -or $outcome -eq "Failed") {
+                    Log "[$device] Pending updates found. Previous intermediary error detected, but SCCM install will still be attempted unless SCCM client is unhealthy." "Yellow"
+                    Add-Decision ([ref]$decision) "SCCMInstallAttemptedAfterIntermediaryError"
+                }
+                else {
+                    Log "[$device] Pending updates found. Starting SCCM install module." "Yellow"
+                }
+
+                try {
+                    Invoke-RemoteWithRetry -Session $session -ScriptBlock {
+                        try {
+                            if ((Get-Service ccmexec -ErrorAction SilentlyContinue).Status -ne "Running") {
+                                Start-Service ccmexec -ErrorAction SilentlyContinue
+                                Start-Sleep -Seconds 10
+                            }
+                        }
+                        catch {}
+
+                        $updates = @(Get-WmiObject -Namespace "ROOT\ccm\ClientSDK" -Class CCM_SoftwareUpdate -ErrorAction Stop)
+
+                        if ($updates -and $updates.Count -ge 1) {
+                            Write-Host "Pending updates found: $($updates.Count)"
+
+                            try {
+                                ([wmiclass]'ROOT\ccm\ClientSDK:CCM_SoftwareUpdatesManager').InstallUpdates([System.Management.ManagementObject[]]$updates)
+                                Write-Host "SCCM InstallUpdates triggered"
+                            }
+                            catch {
+                                Write-Host "InstallUpdates failed. Falling back to SCCM deployment evaluation trigger."
+                                Invoke-WmiMethod -Namespace root\ccm -Class SMS_Client -Name TriggerSchedule -ArgumentList "{00000000-0000-0000-0000-000000000108}" -ErrorAction Stop | Out-Null
+                                Write-Host "Fallback SCCM deployment evaluation trigger executed"
+                            }
+                        }
+                        else {
+                            Write-Host "No pending updates found at install stage"
+                        }
+                    }
+
+                    if ($intermediaryErrorDetected -or $outcome -eq "Failed") { Add-Decision ([ref]$decision) "SCCMInstallAfterIntermediaryError" } else { Add-Decision ([ref]$decision) "SCCMInstall" }
+                    Log "[$device] SCCM install module executed." "Green"
+                }
+                catch {
+                    if (Is-SCCMWMIHealthError -Message $_.Exception.Message) {
+                        Add-Decision ([ref]$decision) "SCCMClientWMIHealthIssue"
+                        $failureCategory = "SCCMClientWMIHealthIssue"
+                        $nextRemediation = "WMI Reset Required"
+                        $sccmClientUnhealthy = $true
+                        $skipSCCMCycles = $true
+                        $skipSCCMInstall = $true
+                        $outcome = "Failed"
+                        $errorMessage += "SCCM install skipped due to SCCM WMI health issue: $($_.Exception.Message); "
+                        Log "[$device] SCCMClientWMIHealthIssue detected during install. SCCM client repair/reinstall required." "Red"
+                    }
+                    else {
+                        Add-Decision ([ref]$decision) "SCCMInstallFailed"
+                        $outcome = "Failed"
+                        $errorMessage += "SCCM install failed: $($_.Exception.Message); "
+                        Log "[$device] SCCM install failed: $($_.Exception.Message)" "Red"
+                    }
+                }
+            }
+            elseif ($data.MissingUpdates -gt 0 -and $data.RebootPending) {
+                Log "[$device] Skipping SCCM install because pending reboot already exists." "Yellow"
+                Add-Decision ([ref]$decision) "SCCMInstallSkippedDueToPendingReboot"
+            }
+            elseif ($data.MissingUpdates -gt 0 -and $skipSCCMInstall) {
+                Log "[$device] Skipping SCCM install because SCCM client is unhealthy or SCCM WMI issue was detected." "Yellow"
+                Add-Decision ([ref]$decision) "SCCMInstallSkippedDueToSCCMClientHealth"
+            }
+
+            # ============================================================
+            # STEP 4: REBOOT LOGIC
+            # ============================================================
+
+            $shouldScheduleReboot = $false
+
+            if ($data.RebootPending) {
+                $shouldScheduleReboot = $true
+                Log "[$device] Pending reboot detected. Reboot required." "Yellow"
+            }
+
+            if ($wuResetPerformed -and $uptimeMoreThan8Hours) {
+                $shouldScheduleReboot = $true
+                Log "[$device] WUReset ran and uptime is more than 8 hours. Reboot required." "Yellow"
+            }
+
+            if ($postRebootRetryRequired) {
+                $shouldScheduleReboot = $true
+                Log "[$device] Post-reboot retry required due to folder lock or timeout." "Yellow"
+            }
+
+            if ($shouldScheduleReboot -and -not ($decision -contains "RebootScheduled")) {
+                try {
+                    Schedule-RemoteReboot8PM -Session $session -TargetDevice $device -Reason "WU remediation condition"
+                    Add-Decision ([ref]$decision) "RebootScheduled"
+                }
+                catch {
+                    Add-Decision ([ref]$decision) "RebootScheduleFailed"
+                    $outcome = "Failed"
+                    $errorMessage += "Reboot scheduling failed: $($_.Exception.Message); "
+                    Log "[$device] Reboot scheduling failed: $($_.Exception.Message)" "Red"
+                }
+            }
+            elseif (-not $shouldScheduleReboot) {
+                Log "[$device] Reboot not required." "Green"
+            }
+        }
+    }
+    catch {
+        $msg = $_.Exception.Message
+        $connStatus = "Failed"
+        $outcome = "Failed"
+
+        $connClass = Classify-ConnectionError -Message $msg
+        Add-Decision ([ref]$decision) $connClass
+        $failureCategory = $connClass
+        $errorMessage += "Main execution failed: $msg; "
+        Log "[$device] $connClass. Main execution failed: $msg" "Red"
+    }
+    finally {
+        if ($session) {
+            Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+            Log "[$device] Remote session closed." "DarkGray"
+        }
+    }
+
+
+    # =========================
+    # NORMALIZE NEXT REMEDIATION
+    # =========================
+
+    $decisionText = ($decision -join ",")
+    $combinedFailureText = "$decisionText $failureCategory $errorMessage"
+
+    if ($combinedFailureText -match "0x800f0915|-2146498283|repair content could not be found") {
+        $nextRemediation = "ISO Candidate"
+        if (-not ($decision -contains "DISMRepairContentMissing")) { $decision += "DISMRepairContentMissing" }
+    }
+    elseif ($combinedFailureText -match "0x800f081f|-2146498529|source files could not be found|source files could not be downloaded") {
+        $nextRemediation = "ISO Candidate"
+        if (-not ($decision -contains "DISMSourceFilesMissing")) { $decision += "DISMSourceFilesMissing" }
+    }
+    elseif ($combinedFailureText -match "SCCMClientWMIHealthIssue|Invalid namespace|Provider load failure|0x8004100e|0x80041013|0x80041002") {
+        $nextRemediation = "WMI Reset Required"
+    }
+    elseif ($combinedFailureText -match "WUResetBlockedByFolderLock|FolderDeleteTimeoutOrLock|SoftwareDistribution|catroot2|Catroot2") {
+        $nextRemediation = "Manual Rename Should be Tried"
+    }
+    elseif ($combinedFailureText -match "SessionLost|Network connectivity.*lost|reconnection attempt failed|connection.*lost") {
+        $nextRemediation = "Check DNS Entry and retry"
+    }
+    elseif ($combinedFailureText -match "DNSFailure|server name cannot be resolved|No such host is known|remote name could not be resolved") {
+        $nextRemediation = "Check DNS Entry and retry"
+    }
+    elseif ($combinedFailureText -match "ConnectionFailure|WinRM cannot complete the operation|firewall exception|cannot connect") {
+        $nextRemediation = "Check Device Connectivity"
+    }
+    elseif ($combinedFailureText -match "BITSDownloaderRenameFailed|Downloader.*Access to the path.*is denied") {
+        $nextRemediation = "Manual BITS Downloader Rename Required"
+    }
+    elseif ($combinedFailureText -match "BITSRemediationFailed|BITS Manual Repair Required") {
+        $nextRemediation = "BITS Manual Repair Required"
+    }
+    elseif ($combinedFailureText -match "BITS Fatal Error|BITS Transient Error - Sustained") {
+        if ($outcome -eq "Failed") {
+            $nextRemediation = "BITS Manual Repair Required"
+        }
+    }
+    elseif ($combinedFailureText -match "CCMExecRecoveryFailed|SCCMClientUnhealthy") {
+        $nextRemediation = "SCCM Client Repair Required"
+    }
+
+    # =========================
+    # CSV RESULT PREP
+    # =========================
+
+    $installedKBsFromSCCMList = ""
+    if ($data.AlreadyInstalledUpdates -and $data.AlreadyInstalledUpdates.Count -gt 0) {
+        $installedKBsFromSCCMList = ($data.AlreadyInstalledUpdates | ForEach-Object { $_.KB } | Sort-Object -Unique) -join ","
+    }
+
+    $sccmUpdateArticleIDs = ""
+    if ($data.UpdateDetails -and $data.UpdateDetails.Count -gt 0) {
+        $sccmUpdateArticleIDs = ($data.UpdateDetails | ForEach-Object { $_.ArticleID } | Where-Object { $_ } | Sort-Object -Unique) -join ","
+    }
+
+    $sccmUpdateErrors = ""
+    if ($data.UpdateDetails -and $data.UpdateDetails.Count -gt 0) {
+        $sccmUpdateErrors = ($data.UpdateDetails | ForEach-Object { "$($_.ArticleID):$($_.ErrorCodeHex)" }) -join ";"
+    }
+
+    # =========================
+    # CSV RESULT
+    # =========================
+
+    $results += [PSCustomObject]@{
+        DeviceName             = $device
+        ConnectionStatus       = $connStatus
+        IntendedWindowsVersion = $IntendedVersion
+        ActualVersion          = $data.ActualPatchLevel
+        LastReboot             = $data.LastBoot
+        FreeDiskGB             = $data.FreeGB
+        PendingReboot          = $data.RebootPending
+        PendingUpdates         = $data.MissingUpdates
+        DecisionTaken          = ($decision -join ",")
+        NextRemediation        = $nextRemediation
+        OutCome                = $outcome
+        ErrorMessage           = $errorMessage
+    }
+}
+
+# =========================
+# EXPORT CSV
+# =========================
+
+$results | Export-Csv $csvPath -NoTypeInformation
+
+Write-Host "`nDONE" -ForegroundColor Green
+Write-Host "CSV: $csvPath" -ForegroundColor Green
+Write-Host "LOG: $logPath" -ForegroundColor Green
